@@ -1,0 +1,161 @@
+import { MessageSquare, Sparkles } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import { AskMatchPanel } from '../components/assistant/AskMatchPanel';
+import { FanChatPanel } from '../components/chat/FanChatPanel';
+import { CommentaryTimeline } from '../components/match/CommentaryTimeline';
+import { CurrentPlayersBar } from '../components/match/CurrentPlayersBar';
+import { MatchHeader } from '../components/match/MatchHeader';
+import { MatchStatsPanel } from '../components/match/MatchStatsPanel';
+import { MatchTabs, type MatchTabId } from '../components/match/MatchTabs';
+import { OverviewPanel } from '../components/match/OverviewPanel';
+import { RecentOversStrip } from '../components/match/RecentOversStrip';
+import { Scoreboard } from '../components/match/Scoreboard';
+import { ScorecardTable } from '../components/match/ScorecardTable';
+import { PredictionsView } from '../components/predictions/PredictionsView';
+import { EmptyState } from '../components/ui/EmptyState';
+import { Skeleton } from '../components/ui/Skeleton';
+import { matchService } from '../services/matchService';
+import type { MatchDetail } from '../types/cricket';
+
+export function MatchCentrePage() {
+  const { slug } = useParams<{ slug?: string }>();
+  const [match, setMatch] = useState<MatchDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<MatchTabId>('overview');
+  const [railTab, setRailTab] = useState<'ai' | 'chat'>('ai');
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    void matchService.getMatchBySlug(slug).then((data) => {
+      if (!active) return;
+      setMatch(data);
+      setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [slug]);
+
+  if (loading) {
+    return (
+      <div className="space-y-5">
+        <Skeleton className="h-14 w-2/3" />
+        <Skeleton className="h-56 w-full rounded-3xl" />
+        <div className="grid gap-3 md:grid-cols-2">
+          <Skeleton className="h-28 rounded-2xl" />
+          <Skeleton className="h-28 rounded-2xl" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!match) {
+    return (
+      <EmptyState
+        icon={<Sparkles className="h-5 w-5" />}
+        title="Match not found"
+        description="The requested fixture could not be located in the current demo schedule."
+        action={
+          <Link
+            to="/matches"
+            className="inline-flex h-10 items-center rounded-xl bg-[#C7F464] px-4 text-sm font-semibold text-[#080B12]"
+          >
+            Browse Matches
+          </Link>
+        }
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-6 animate-fade-up">
+      <MatchHeader match={match} />
+
+      {!match.isFeatured ? (
+        <div className="rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/[0.08] px-4 py-2.5 text-xs text-[#FCD34D]">
+          Preview notice: Detailed ball-by-ball commentary, scorecard, and charts are currently
+          populated with the featured demo match dataset while multi-match backend feeds connect in
+          Phase 3.
+        </div>
+      ) : null}
+
+      <div className="grid gap-6 xl:grid-cols-[1fr_360px] xl:items-start">
+        {/* Primary Broadcast Lane */}
+        <div className="min-w-0 space-y-5">
+          <Scoreboard match={match} />
+
+          <CurrentPlayersBar batters={match.activeBatters} bowler={match.currentBowler} />
+
+          <RecentOversStrip
+            currentOverBalls={match.recentBalls}
+            previousOverBalls={match.previousOverBalls}
+            currentOverNumber={match.overs.split('.')[0] ?? '17'}
+          />
+
+          <div className="pt-1">
+            <MatchTabs activeTab={activeTab} onChange={setActiveTab} />
+
+            <div className="mt-5">
+              {activeTab === 'overview' ? (
+                <OverviewPanel
+                  match={match}
+                  onJumpToCommentary={() => setActiveTab('commentary')}
+                />
+              ) : activeTab === 'commentary' ? (
+                <CommentaryTimeline items={match.commentary} />
+              ) : activeTab === 'scorecard' ? (
+                <ScorecardTable scorecards={match.scorecards} />
+              ) : activeTab === 'stats' ? (
+                <MatchStatsPanel match={match} />
+              ) : (
+                <PredictionsView match={match} />
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Sticky Companion Rail (Ask AI + Fan Chat) */}
+        <aside className="space-y-3 xl:sticky xl:top-20">
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-white/[0.08] bg-[#101622] p-1">
+            <button
+              type="button"
+              onClick={() => setRailTab('ai')}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                railTab === 'ai'
+                  ? 'bg-[#C7F464] text-[#080B12]'
+                  : 'text-[#98A2B3] hover:text-[#F5F7FA]'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Ask AI
+            </button>
+            <button
+              type="button"
+              onClick={() => setRailTab('chat')}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                railTab === 'chat'
+                  ? 'bg-[#F5F7FA] text-[#080B12]'
+                  : 'text-[#98A2B3] hover:text-[#F5F7FA]'
+              }`}
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              Fan Chat
+            </button>
+          </div>
+
+          {railTab === 'ai' ? (
+            <AskMatchPanel match={match} compact />
+          ) : (
+            <FanChatPanel
+              matchSlug={match.slug}
+              matchLabel={`${match.homeTeam.code} v ${match.awayTeam.code}`}
+              compact
+            />
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+}
