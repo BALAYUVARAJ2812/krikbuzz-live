@@ -17,7 +17,7 @@ export function ProfilePage() {
       return;
     }
     toast.success('Signed out safely');
-    navigate('/login', { replace: true });
+    navigate('/', { replace: true });
   };
 
   if (loading) {

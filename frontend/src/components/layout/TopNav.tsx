@@ -1,6 +1,7 @@
-import { Menu, Radio, Sparkles, TrendingUp, Trophy, User, X } from 'lucide-react';
+import { LogOut, Menu, Radio, Sparkles, TrendingUp, Trophy, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { Link, NavLink, useLocation } from 'react-router-dom';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { toast } from 'sonner';
 import { useAuth } from '../../context/AuthContext';
 import { Badge } from '../ui/Badge';
 
@@ -51,10 +52,20 @@ export function BrandLogo() {
 }
 
 export function TopNav() {
-  const { user, profile } = useAuth();
+  const { user, profile, loading, signOut } = useAuth();
   const [scrolled, setScrolled] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { pathname } = useLocation();
+  const navigate = useNavigate();
+
+  const handleSignOut = async () => {
+    await signOut();
+    toast.success('Signed out safely');
+    navigate('/', { replace: true });
+  };
+
+  const displayHandle = profile?.username || user?.email?.split('@')[0] || 'fan';
+  const initials = displayHandle.slice(0, 2).toUpperCase();
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 12);
@@ -115,17 +126,45 @@ export function TopNav() {
         </nav>
 
         <div className="flex items-center gap-2">
-          <Badge variant="demo" className="hidden sm:inline-flex">
-            Demo Feed
-          </Badge>
-
-          <Link
-            to={user ? '/profile' : '/login'}
-            className="hidden items-center gap-1.5 rounded-xl border border-white/10 bg-[#101622] px-3.5 py-2 text-xs font-semibold text-[#F5F7FA] transition-colors hover:border-white/20 hover:bg-[#151D2B] sm:inline-flex"
-          >
-            <User className="h-3.5 w-3.5 text-[#C7F464]" />
-            <span>{user ? profile?.username ?? 'Profile' : 'Sign in'}</span>
-          </Link>
+          {loading ? (
+            <div className="hidden h-9 w-24 animate-pulse rounded-xl bg-white/[0.06] sm:block" />
+          ) : user ? (
+            <div className="hidden items-center gap-2 sm:flex">
+              <Link
+                to="/profile"
+                className="inline-flex items-center gap-2 rounded-xl border border-[#C7F464]/30 bg-[#101622] px-2.5 py-1.5 text-xs font-semibold text-[#F5F7FA] transition-colors hover:border-[#C7F464]/60 hover:bg-[#151D2B]"
+              >
+                <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#C7F464] text-[10px] font-bold text-[#080B12]">
+                  {initials}
+                </span>
+                <span>@{displayHandle}</span>
+              </Link>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                aria-label="Sign out"
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/10 bg-[#101622] px-3 text-xs font-medium text-[#98A2B3] transition-colors hover:border-white/20 hover:text-[#F5F7FA]"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign out</span>
+              </button>
+            </div>
+          ) : (
+            <div className="hidden items-center gap-2 sm:flex">
+              <Link
+                to="/login"
+                className="inline-flex items-center rounded-xl border border-white/10 bg-[#101622] px-3.5 py-2 text-xs font-semibold text-[#F5F7FA] transition-colors hover:border-white/20 hover:bg-[#151D2B]"
+              >
+                Sign in
+              </Link>
+              <Link
+                to="/register"
+                className="inline-flex items-center rounded-xl bg-[#C7F464] px-3.5 py-2 text-xs font-semibold text-[#080B12] transition-colors hover:bg-[#d4fa7d]"
+              >
+                Register
+              </Link>
+            </div>
+          )}
 
           <button
             type="button"
@@ -175,12 +214,21 @@ export function TopNav() {
 
           <div className="mt-4 flex items-center gap-2 border-t border-white/[0.08] pt-4">
             {user ? (
-              <Link
-                to="/profile"
-                className="flex-1 rounded-xl bg-[#C7F464] px-4 py-2.5 text-center text-sm font-semibold text-[#080B12]"
-              >
-                {profile?.username ? `@${profile.username}` : 'Profile'}
-              </Link>
+              <>
+                <Link
+                  to="/profile"
+                  className="flex-1 rounded-xl bg-[#C7F464] px-4 py-2.5 text-center text-sm font-semibold text-[#080B12]"
+                >
+                  @{displayHandle}
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="flex-1 rounded-xl border border-white/12 bg-[#151D2B] px-4 py-2.5 text-center text-sm font-medium text-[#F5F7FA]"
+                >
+                  Sign out
+                </button>
+              </>
             ) : (
               <>
                 <Link

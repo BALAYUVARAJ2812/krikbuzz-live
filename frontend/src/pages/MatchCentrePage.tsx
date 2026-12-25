@@ -5,6 +5,7 @@ import { AskMatchPanel } from '../components/assistant/AskMatchPanel';
 import { FanChatPanel } from '../components/chat/FanChatPanel';
 import { CommentaryTimeline } from '../components/match/CommentaryTimeline';
 import { CurrentPlayersBar } from '../components/match/CurrentPlayersBar';
+import { InningsSummaryCard } from '../components/match/InningsSummaryCard';
 import { MatchHeader } from '../components/match/MatchHeader';
 import { MatchStatsPanel } from '../components/match/MatchStatsPanel';
 import { MatchTabs, type MatchTabId } from '../components/match/MatchTabs';
@@ -15,12 +16,14 @@ import { ScorecardTable } from '../components/match/ScorecardTable';
 import { PredictionsView } from '../components/predictions/PredictionsView';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Skeleton } from '../components/ui/Skeleton';
+import { authorizedFetch, connectMatchSocket } from '../lib/realtime';
 import { matchService } from '../services/matchService';
-import type { MatchDetail } from '../types/cricket';
+import type { CommentaryItem, MatchDetail } from '../types/cricket';
 
 export function MatchCentrePage() {
   const { slug } = useParams<{ slug?: string }>();
   const [match, setMatch] = useState<MatchDetail | null>(null);
+  const [liveCommentary, setLiveCommentary] = useState<CommentaryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<MatchTabId>('overview');
   const [railTab, setRailTab] = useState<'ai' | 'chat'>('ai');
@@ -37,6 +40,103 @@ export function MatchCentrePage() {
       active = false;
     };
   }, [slug]);
+
+  useEffect(() => {
+    if (!match) return;
+    const matchId = match.isFeatured ? 'demo' : match.slug;
+
+    void authorizedFetch(`/api/ai/commentary/${matchId}?limit=40`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { commentary?: Array<{
+        id: string;
+        sequence_number: number;
+        innings: number;
+        over_number: number;
+        ball_number: number;
+        batter_name: string;
+        bowler_name: string;
+        runs_batter: number;
+        runs_extras: number;
+        extra_type: string | null;
+        is_wicket: boolean;
+        commentary_text: string;
+      }> } | null) => {
+        if (!body?.commentary) return;
+        const mapped: CommentaryItem[] = body.commentary.map((c, idx) => ({
+          id: c.id,
+          overBall: `${c.over_number}.${c.ball_number}`,
+          overNumber: c.over_number,
+          innings: c.innings,
+          bowler: c.bowler_name,
+          batter: c.batter_name,
+          runs: c.runs_batter + c.runs_extras,
+          type: c.is_wicket
+            ? 'wicket'
+            : c.extra_type
+              ? 'extra'
+              : c.runs_batter === 6
+                ? 'six'
+                : c.runs_batter === 4
+                  ? 'four'
+                  : c.runs_batter === 0
+                    ? 'dot'
+                    : 'single',
+          badgeLabel: c.is_wicket ? 'OUT' : c.extra_type ? c.extra_type.toUpperCase() : String(c.runs_batter),
+          title: `${c.bowler_name} to ${c.batter_name}`,
+          description: c.commentary_text,
+          isNew: idx === 0,
+        }));
+        setLiveCommentary(mapped);
+      })
+      .catch(() => {});
+
+    return connectMatchSocket({
+      matchSlug: matchId,
+      onEvent: (event) => {
+        if (event.type === 'commentary:new') {
+          const c = event.data as {
+            id: string;
+            over_number: number;
+            ball_number: number;
+            batter_name: string;
+            bowler_name: string;
+            runs_batter: number;
+            runs_extras: number;
+            extra_type: string | null;
+            is_wicket: boolean;
+            commentary_text: string;
+          };
+          const item: CommentaryItem = {
+            id: c.id,
+            overBall: `${c.over_number}.${c.ball_number}`,
+            overNumber: c.over_number,
+            innings: 1,
+            bowler: c.bowler_name,
+            batter: c.batter_name,
+            runs: c.runs_batter + c.runs_extras,
+            type: c.is_wicket
+              ? 'wicket'
+              : c.extra_type
+                ? 'extra'
+                : c.runs_batter === 6
+                  ? 'six'
+                  : c.runs_batter === 4
+                    ? 'four'
+                    : c.runs_batter === 0
+                      ? 'dot'
+                      : 'single',
+            badgeLabel: c.is_wicket ? 'OUT' : c.extra_type ? c.extra_type.toUpperCase() : String(c.runs_batter),
+            title: `${c.bowler_name} to ${c.batter_name}`,
+            description: c.commentary_text,
+            isNew: true,
+          };
+          setLiveCommentary((prev) =>
+            prev.some((x) => x.id === item.id) ? prev : [item, ...prev],
+          );
+        }
+      },
+    });
+  }, [match]);
 
   if (loading) {
     return (
@@ -99,12 +199,17 @@ export function MatchCentrePage() {
 
             <div className="mt-5">
               {activeTab === 'overview' ? (
-                <OverviewPanel
-                  match={match}
-                  onJumpToCommentary={() => setActiveTab('commentary')}
-                />
+                <div className="space-y-6">
+                  <InningsSummaryCard matchId={match.isFeatured ? 'demo' : match.slug} innings={1} />
+                  <OverviewPanel
+                    match={match}
+                    onJumpToCommentary={() => setActiveTab('commentary')}
+                  />
+                </div>
               ) : activeTab === 'commentary' ? (
-                <CommentaryTimeline items={match.commentary} />
+                <CommentaryTimeline
+                  items={liveCommentary.length > 0 ? liveCommentary : match.commentary}
+                />
               ) : activeTab === 'scorecard' ? (
                 <ScorecardTable scorecards={match.scorecards} />
               ) : activeTab === 'stats' ? (
@@ -149,7 +254,7 @@ export function MatchCentrePage() {
             <AskMatchPanel match={match} compact />
           ) : (
             <FanChatPanel
-              matchSlug={match.slug}
+              matchSlug={match.isFeatured ? 'demo' : match.slug}
               matchLabel={`${match.homeTeam.code} v ${match.awayTeam.code}`}
               compact
             />

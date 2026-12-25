@@ -13,10 +13,12 @@ import {
   listUserPredictions,
   submitOverPrediction,
 } from '../db/repository';
+import { chatRateLimitMiddleware } from '../middleware/chatRateLimit';
 import { AppError } from '../middleware/errorHandler';
 import { createRateLimit } from '../middleware/rateLimit';
 import { optionalAuth, requireAuth, type AuthenticatedRequest } from '../middleware/requireAuth';
 import { requireRole } from '../middleware/requireRole';
+import { moderateChatMessage } from '../services/aiModeration';
 import { DEFAULT_SCORING_CONFIG } from '../services/predictionScoring';
 import { wsHub } from '../services/wsHub';
 
@@ -36,12 +38,6 @@ const overPredictionSchema = z.object({
 
 const chatSchema = z.object({
   body: z.string().trim().min(1, 'Message cannot be empty.').max(500, 'Message exceeds 500 characters.'),
-});
-
-const chatRateLimit = createRateLimit({
-  windowMs: 10_000,
-  maxRequests: 5,
-  message: 'Slow down — max 5 chat messages every 10 seconds.',
 });
 
 const predictionRateLimit = createRateLimit({
@@ -221,7 +217,7 @@ router.post(
   '/:slug/chat',
   requireAuth,
   requireRole('fan', 'admin'),
-  chatRateLimit,
+  chatRateLimitMiddleware,
   async (req: AuthenticatedRequest, res, next) => {
     try {
       const parsed = chatSchema.safeParse(req.body);
@@ -231,15 +227,33 @@ router.post(
       }
 
       const match = await resolveMatchOr404(String(req.params.slug));
-      // Prevent impersonation: author identity comes ONLY from verified authUser context
+      const moderation = await moderateChatMessage(parsed.data.body);
+      if (moderation.decision === 'BLOCK') {
+        res.status(422).json({
+          success: false,
+          error: 'MESSAGE_BLOCKED',
+          message: 'Your message violates community guidelines.',
+        });
+        return;
+      }
+
       const message = await createChatMessage({
         matchId: match.id,
         userId: req.authUser!.id,
-        displayName: req.authUser!.displayName,
+        displayName: req.authUser!.username || req.authUser!.displayName,
         body: parsed.data.body,
       });
 
-      wsHub.broadcastToMatch(match.slug, 'chat:message', { message });
+      wsHub.broadcastToMatch(match.slug, 'chat:message', {
+        id: message.id,
+        matchId: match.slug,
+        user: {
+          id: req.authUser!.id,
+          username: req.authUser!.username || req.authUser!.displayName,
+        },
+        content: message.body,
+        createdAt: message.created_at,
+      });
       res.status(201).json({ message });
     } catch (error) {
       next(error);

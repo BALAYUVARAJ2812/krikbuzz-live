@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: krikbuzz-live-api
+    runtime: node
+    plan: free
+    rootDir: .
+    buildCommand: npm install && npm run build --workspace=backend
+    startCommand: npm run start --workspace=backend
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 4000
+      - key: CORS_ORIGIN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL
+        value: "true"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: AI_MODERATION_PROVIDER
+        value: gemini
+      - key: AI_MODERATION_MODEL
+        value: gemini-2.5-flash
+      - key: AI_MODERATION_TIMEOUT_MS
+        value: "8000"
+      - key: WS_PATH
+        value: /ws
+      - key: SIMULATOR_INTERVAL_MS
+        value: "3000"
+      - key: SIMULATOR_AUTO_START
+        value: "true"

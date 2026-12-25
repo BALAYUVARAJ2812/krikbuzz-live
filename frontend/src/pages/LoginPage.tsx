@@ -1,23 +1,22 @@
 import { AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Link, Navigate, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { AuthFormLayout } from '../components/auth/AuthFormLayout';
 import { Button } from '../components/ui/Button';
 import { useAuth } from '../context/AuthContext';
 
 export function LoginPage() {
-  const { signIn, user, loading } = useAuth();
+  const { signIn } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const redirectTo = (location.state as { from?: string } | null)?.from || '/';
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  if (!loading && user) {
-    return <Navigate to="/profile" replace />;
-  }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -33,7 +32,7 @@ export function LoginPage() {
     }
 
     toast.success('Signed in to Krikbuzz Live');
-    navigate('/profile', { replace: true });
+    navigate(redirectTo, { replace: true });
   };
 
   return (
@@ -103,13 +102,6 @@ export function LoginPage() {
         <Button type="submit" size="lg" className="w-full" disabled={submitting}>
           {submitting ? 'Signing in...' : 'Sign in'}
         </Button>
-
-        <p className="text-center text-[11px] text-[#667085]">
-          Want to preview the profile screen?{' '}
-          <Link to="/profile" className="text-[#CBD5E1] underline hover:text-[#C7F464]">
-            View Profile Shell
-          </Link>
-        </p>
       </form>
     </AuthFormLayout>
   );

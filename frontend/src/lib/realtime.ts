@@ -1,3 +1,4 @@
+import { frontendEnv } from '../config/env';
 import { buildApiUrl } from './api';
 import { getSupabaseClient } from './supabase';
 
@@ -16,6 +17,8 @@ export interface WsServerEvent<T = unknown> {
     | 'prediction:locked'
     | 'prediction:scored'
     | 'leaderboard:update'
+    | 'commentary:new'
+    | 'innings:summary'
     | 'simulator:status';
   matchId?: string;
   seq?: number;
@@ -102,7 +105,17 @@ export function connectMatchSocket(params: {
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const token = await getAccessToken();
-    const wsUrl = new URL(`${protocol}//${window.location.host}/ws`);
+
+    let baseWsEndpoint: string;
+    if (frontendEnv.wsUrl) {
+      baseWsEndpoint = frontendEnv.wsUrl;
+    } else if (frontendEnv.apiBaseUrl) {
+      baseWsEndpoint = `${frontendEnv.apiBaseUrl.replace(/^http/i, 'ws')}/ws`;
+    } else {
+      baseWsEndpoint = `${protocol}//${window.location.host}/ws`;
+    }
+
+    const wsUrl = new URL(baseWsEndpoint);
     wsUrl.searchParams.set('match', params.matchSlug);
     if (hasConnectedOnce || lastSeq > 0) {
       wsUrl.searchParams.set('lastSeq', String(lastSeq));

@@ -1,30 +1,25 @@
-import { AlertCircle, CheckCircle2, Eye, EyeOff } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Link, Navigate, useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { AuthFormLayout } from '../components/auth/AuthFormLayout';
 import { Button } from '../components/ui/Button';
 import { useAuth } from '../context/AuthContext';
 
 export function RegisterPage() {
-  const { signUp, user, loading } = useAuth();
+  const { signUp } = useAuth();
   const navigate = useNavigate();
+
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  if (!loading && user) {
-    return <Navigate to="/profile" replace />;
-  }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setError(null);
-    setConfirmationMessage(null);
     setSubmitting(true);
 
     const result = await signUp({ username, email, password });
@@ -35,16 +30,8 @@ export function RegisterPage() {
       return;
     }
 
-    if (result.requiresEmailConfirmation) {
-      setConfirmationMessage(
-        'Account created! Please check your email inbox and confirm your address before signing in.',
-      );
-      toast.success('Confirmation email sent');
-      return;
-    }
-
-    toast.success('Account created and signed in');
-    navigate('/profile', { replace: true });
+    toast.success('Account created! Welcome to Krikbuzz Live');
+    navigate('/', { replace: true });
   };
 
   return (
@@ -68,16 +55,6 @@ export function RegisterPage() {
           >
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{error}</span>
-          </div>
-        ) : null}
-
-        {confirmationMessage ? (
-          <div
-            role="status"
-            className="flex items-start gap-2 rounded-xl border border-[#39D98A]/35 bg-[#39D98A]/10 px-3.5 py-2.5 text-xs leading-relaxed text-[#39D98A]"
-          >
-            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{confirmationMessage}</span>
           </div>
         ) : null}
 

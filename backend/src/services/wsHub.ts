@@ -27,6 +27,8 @@ export type WsEventType =
   | 'prediction:locked'
   | 'prediction:scored'
   | 'leaderboard:update'
+  | 'commentary:new'
+  | 'innings:summary'
   | 'simulator:status';
 
 export interface WsEnvelope<T = unknown> {

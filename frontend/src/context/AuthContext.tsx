@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { buildApiUrl } from '../lib/api';
 import { getSupabaseClient, isFrontendSupabaseConfigured } from '../lib/supabase';
 
 export interface UserProfile {
@@ -15,7 +16,7 @@ export interface UserProfile {
   username: string;
   display_name: string;
   avatar_url: string | null;
-  role: 'fan' | 'moderator' | 'admin';
+  role: 'fan' | 'admin';
   points: number;
   created_at: string;
   updated_at: string;
@@ -24,7 +25,19 @@ export interface UserProfile {
 export interface AuthActionResult {
   ok: boolean;
   error?: string;
-  requiresEmailConfirmation?: boolean;
+}
+
+interface AuthApiPayload {
+  success?: boolean;
+  profile?: UserProfile | null;
+  session?: {
+    access_token: string;
+    refresh_token: string;
+  };
+  error?: {
+    code?: string;
+    message?: string;
+  };
 }
 
 interface AuthContextValue {
@@ -85,14 +98,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let mounted = true;
 
     const initialize = async () => {
-      const { data } = await supabase.auth.getSession();
-      if (!mounted) return;
-      setSession(data.session);
-      if (data.session?.user?.id) {
-        const fetched = await fetchProfile(data.session.user.id);
-        if (mounted) setProfile(fetched);
+      try {
+        const { data } = await supabase.auth.getSession();
+        if (!mounted) return;
+
+        if (data.session?.user?.id) {
+          // Verify token is still valid server-side on startup
+          const { data: userCheck, error: userErr } = await supabase.auth.getUser();
+          if (!mounted) return;
+
+          if (userErr || !userCheck.user) {
+            await supabase.auth.signOut();
+            if (!mounted) return;
+            setSession(null);
+            setProfile(null);
+          } else {
+            setSession(data.session);
+            const fetched = await fetchProfile(data.session.user.id);
+            if (mounted) setProfile(fetched);
+          }
+        } else {
+          setSession(null);
+          setProfile(null);
+        }
+      } finally {
+        if (mounted) setLoading(false);
       }
-      setLoading(false);
     };
 
     void initialize();
@@ -147,44 +178,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!supabase) {
         return {
           ok: false,
-          error:
-            'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to frontend/.env.',
+          error: 'Supabase is not configured. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
         };
       }
 
-      // Role is NEVER sent from the client — database trigger assigns role='fan'.
-      const { data, error } = await supabase.auth.signUp({
-        email: cleanEmail,
-        password,
-        options: {
-          data: {
-            username: cleanUsername,
-            display_name: cleanUsername,
-          },
-          emailRedirectTo: `${window.location.origin}/login`,
-        },
-      });
+      try {
+        const res = await fetch(buildApiUrl('/api/v1/auth/signup'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: cleanUsername, email: cleanEmail, password }),
+        });
 
-      if (error) {
-        return { ok: false, error: error.message };
+        const payload = (await res.json().catch(() => ({}))) as AuthApiPayload;
+
+        if (!res.ok || !payload.session) {
+          return {
+            ok: false,
+            error: payload.error?.message || `Unable to create account (HTTP ${res.status}).`,
+          };
+        }
+
+        const { data: sessionData, error: sessionErr } = await supabase.auth.setSession({
+          access_token: payload.session.access_token,
+          refresh_token: payload.session.refresh_token,
+        });
+
+        if (sessionErr || !sessionData.session) {
+          return {
+            ok: false,
+            error: sessionErr?.message || 'Account created, but session initialization failed.',
+          };
+        }
+
+        setSession(sessionData.session);
+        setProfile(
+          payload.profile ?? (await fetchProfile(sessionData.session.user.id)),
+        );
+
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error while creating account. Please try again.' };
       }
-
-      // Supabase returns empty identities array when email already exists and confirmation is enabled.
-      if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-        return { ok: false, error: 'An account with this email already exists.' };
-      }
-
-      if (!data.session) {
-        return { ok: true, requiresEmailConfirmation: true };
-      }
-
-      setSession(data.session);
-      if (data.user?.id) {
-        const fetched = await fetchProfile(data.user.id);
-        setProfile(fetched);
-      }
-
-      return { ok: true, requiresEmailConfirmation: false };
     },
     [fetchProfile],
   );
@@ -196,7 +230,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         return { ok: false, error: 'Please enter a valid email address.' };
       }
-      if (password.length < 6) {
+      if (password.length < 1) {
         return { ok: false, error: 'Please enter your password.' };
       }
 
@@ -204,47 +238,56 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!supabase) {
         return {
           ok: false,
-          error:
-            'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to frontend/.env.',
+          error: 'Supabase is not configured. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
         };
       }
 
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: cleanEmail,
-        password,
-      });
+      try {
+        const res = await fetch(buildApiUrl('/api/v1/auth/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: cleanEmail, password }),
+        });
 
-      if (error) {
-        return { ok: false, error: error.message };
+        const payload = (await res.json().catch(() => ({}))) as AuthApiPayload;
+
+        if (!res.ok || !payload.session) {
+          return {
+            ok: false,
+            error: payload.error?.message || `Unable to sign in (HTTP ${res.status}).`,
+          };
+        }
+
+        const { data: sessionData, error: sessionErr } = await supabase.auth.setSession({
+          access_token: payload.session.access_token,
+          refresh_token: payload.session.refresh_token,
+        });
+
+        if (sessionErr || !sessionData.session) {
+          return {
+            ok: false,
+            error: sessionErr?.message || 'Login succeeded, but session initialization failed.',
+          };
+        }
+
+        setSession(sessionData.session);
+        setProfile(
+          payload.profile ?? (await fetchProfile(sessionData.session.user.id)),
+        );
+
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error while signing in. Please try again.' };
       }
-
-      setSession(data.session);
-      if (data.user?.id) {
-        const fetched = await fetchProfile(data.user.id);
-        setProfile(fetched);
-      }
-
-      return { ok: true };
     },
     [fetchProfile],
   );
 
   const signOut = useCallback(async (): Promise<AuthActionResult> => {
     const supabase = getSupabaseClient();
-    if (!supabase) {
-      setSession(null);
-      setProfile(null);
-      return {
-        ok: false,
-        error: 'Supabase is not configured yet; no remote session to sign out of.',
-      };
+    if (supabase) {
+      await supabase.auth.signOut();
     }
-
-    const { error } = await supabase.auth.signOut();
-    if (error) {
-      return { ok: false, error: error.message };
-    }
-
     setSession(null);
     setProfile(null);
     return { ok: true };

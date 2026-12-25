@@ -2,11 +2,16 @@ import { env } from '../config/env';
 import {
   commitDeliveryTransaction,
   ensureDemoMatch,
+  getGroundedMatchContext,
+  getInningsSummary,
   getLeaderboard,
   resetDemoMatch,
+  saveBallCommentary,
+  saveInningsSummary,
   type PersistedBall,
   type PersistedMatch,
 } from '../db/repository';
+import { generateBallCommentary, generateInningsHighlights } from './aiCricket';
 import type { ComputedScoreboard, ExtraType } from './cricketScoring';
 import { wsHub } from './wsHub';
 
@@ -364,6 +369,9 @@ class BallSimulator {
         }
       }
 
+      // Non-blocking AI commentary & innings summary (never delays live scoreboard/WS)
+      void this.processPostCommitAi(committed.match, committed.ball, committed.scoreboard);
+
       return committed;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Simulator persistence failed.';
@@ -372,6 +380,71 @@ class BallSimulator {
       return null;
     } finally {
       this.ticking = false;
+    }
+  }
+
+  private async processPostCommitAi(
+    match: PersistedMatch,
+    ball: PersistedBall,
+    scoreboard: ComputedScoreboard,
+  ): Promise<void> {
+    try {
+      const generated = await generateBallCommentary({ ball, match, scoreboard });
+      if (generated) {
+        const saved = await saveBallCommentary({
+          matchId: match.id,
+          ballId: ball.id,
+          sequenceNumber: ball.sequence_number,
+          commentaryText: generated.text,
+          modelName: generated.model,
+        });
+        if (saved) {
+          wsHub.broadcastToMatch(
+            match.slug,
+            'commentary:new',
+            {
+              ...saved,
+              over_number: ball.over_number,
+              ball_number: ball.ball_number,
+              batter_name: ball.batter_name,
+              bowler_name: ball.bowler_name,
+              runs_batter: ball.runs_batter,
+              runs_extras: ball.runs_extras,
+              extra_type: ball.extra_type,
+              is_wicket: ball.is_wicket,
+            },
+            ball.sequence_number,
+          );
+        }
+      }
+
+      // Generate 3-highlight summary when an innings finishes (preventing duplicates via DB UNIQUE)
+      if (scoreboard.status === 'innings_break' || scoreboard.status === 'completed') {
+        const existingSummary = await getInningsSummary(match.id, scoreboard.innings);
+        if (!existingSummary) {
+          const { context } = await getGroundedMatchContext(match.slug, scoreboard.innings);
+          const aiSummary = await generateInningsHighlights(context);
+          if (aiSummary) {
+            const savedSummary = await saveInningsSummary({
+              matchId: match.id,
+              innings: scoreboard.innings,
+              highlights: aiSummary.highlights,
+              modelName: aiSummary.model,
+            });
+            if (savedSummary) {
+              wsHub.broadcastToMatch(
+                match.slug,
+                'innings:summary',
+                savedSummary,
+                ball.sequence_number,
+              );
+            }
+          }
+        }
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Post-commit AI processing error';
+      console.warn(`[simulator-ai] Non-fatal AI error: ${msg}`);
     }
   }
 }

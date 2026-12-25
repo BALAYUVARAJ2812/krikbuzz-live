@@ -39,6 +39,11 @@ const envSchema = z.object({
     .optional()
     .default('false')
     .transform((value) => value === 'true'),
+  AI_MODERATION_PROVIDER: z.enum(['gemini', 'openai', 'local']).default('gemini'),
+  GEMINI_API_KEY: z.string().optional().default(''),
+  AI_API_KEY: z.string().optional().default(''),
+  AI_MODERATION_MODEL: z.string().optional().default(''),
+  AI_MODERATION_TIMEOUT_MS: z.coerce.number().int().min(500).max(20000).default(8000),
 });
 
 const parsed = envSchema.safeParse(process.env);

@@ -9,10 +9,15 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
+    "test:unit": "tsx src/scripts/testUnit.ts",
+    "test:api": "tsx src/scripts/testApiContracts.ts",
     "test:load": "tsx src/scripts/loadTestWs.ts",
-    "test:load:self": "tsx src/scripts/loadTestWs.ts --self-test"
+    "test:load:self": "tsx src/scripts/loadTestWs.ts --self-test",
+    "test:phase6": "tsx src/scripts/testPhase6Chat.ts",
+    "test:phase7": "tsx src/scripts/testPhase7Ai.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "@supabase/supabase-js": "^2.121.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",

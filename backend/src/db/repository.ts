@@ -11,6 +11,7 @@ import {
   scoreOverPrediction,
   type ActualOverResult,
 } from '../services/predictionScoring';
+import type { GroundedMatchContext, InningsHighlight } from '../services/aiCricket';
 import { getDatabasePool, isDatabaseConfigured } from './pool';
 
 export interface PersistedMatch {
@@ -53,7 +54,9 @@ export interface PersistedChatMessage {
   match_id: string;
   user_id: string | null;
   display_name: string;
+  username?: string;
   body: string;
+  moderation_status?: 'approved' | 'blocked';
   created_at: string;
 }
 
@@ -700,6 +703,224 @@ export async function listUserPredictions(
   return rows;
 }
 
+export interface PersistedBallCommentary {
+  id: string;
+  match_id: string;
+  ball_id: string;
+  sequence_number: number;
+  commentary_text: string;
+  model_name: string;
+  created_at: string;
+}
+
+export interface PersistedInningsSummary {
+  id: string;
+  match_id: string;
+  innings: number;
+  highlights: InningsHighlight[];
+  model_name: string;
+  created_at: string;
+}
+
+export async function saveBallCommentary(params: {
+  matchId: string;
+  ballId: string;
+  sequenceNumber: number;
+  commentaryText: string;
+  modelName: string;
+}): Promise<PersistedBallCommentary | null> {
+  const pool = requirePool();
+  const { rows } = await pool.query<PersistedBallCommentary>(
+    `INSERT INTO public.ball_commentary (match_id, ball_id, sequence_number, commentary_text, model_name)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (ball_id) DO NOTHING
+     RETURNING id, match_id, ball_id, sequence_number, commentary_text, model_name, created_at`,
+    [
+      params.matchId,
+      params.ballId,
+      params.sequenceNumber,
+      params.commentaryText,
+      params.modelName,
+    ],
+  );
+  if (!rows[0]) return null;
+  return { ...rows[0], sequence_number: Number(rows[0].sequence_number) };
+}
+
+export async function listBallCommentary(matchId: string, limit = 60) {
+  const pool = requirePool();
+  const { rows } = await pool.query(
+    `SELECT
+       bc.id,
+       bc.match_id,
+       bc.ball_id,
+       bc.sequence_number,
+       bc.commentary_text,
+       bc.model_name,
+       bc.created_at,
+       b.innings,
+       b.over_number,
+       b.ball_number,
+       b.batter_name,
+       b.bowler_name,
+       b.runs_batter,
+       b.runs_extras,
+       b.extra_type,
+       b.is_legal,
+       b.is_wicket,
+       b.wicket_type
+     FROM public.ball_commentary bc
+     JOIN public.balls b ON b.id = bc.ball_id
+     WHERE bc.match_id = $1
+     ORDER BY bc.sequence_number DESC
+     LIMIT $2`,
+    [matchId, Math.min(200, Math.max(1, limit))],
+  );
+  return rows.map((r) => ({ ...r, sequence_number: Number(r.sequence_number) }));
+}
+
+export async function getInningsSummary(
+  matchId: string,
+  innings: number,
+): Promise<PersistedInningsSummary | null> {
+  const pool = requirePool();
+  const { rows } = await pool.query<PersistedInningsSummary>(
+    `SELECT id, match_id, innings, highlights, model_name, created_at
+     FROM public.innings_summaries
+     WHERE match_id = $1 AND innings = $2
+     LIMIT 1`,
+    [matchId, innings],
+  );
+  return rows[0] ?? null;
+}
+
+export async function saveInningsSummary(params: {
+  matchId: string;
+  innings: number;
+  highlights: InningsHighlight[];
+  modelName: string;
+}): Promise<PersistedInningsSummary | null> {
+  const pool = requirePool();
+  const { rows } = await pool.query<PersistedInningsSummary>(
+    `INSERT INTO public.innings_summaries (match_id, innings, highlights, model_name)
+     VALUES ($1, $2, $3::jsonb, $4)
+     ON CONFLICT (match_id, innings) DO NOTHING
+     RETURNING id, match_id, innings, highlights, model_name, created_at`,
+    [params.matchId, params.innings, JSON.stringify(params.highlights), params.modelName],
+  );
+  return rows[0] ?? null;
+}
+
+export async function saveMatchQaHistory(params: {
+  matchId: string;
+  userId?: string | null;
+  question: string;
+  answer: string;
+  refused: boolean;
+}): Promise<void> {
+  const pool = requirePool();
+  await pool.query(
+    `INSERT INTO public.match_qa_history (match_id, user_id, question, answer, refused)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [params.matchId, params.userId ?? null, params.question, params.answer, params.refused],
+  );
+}
+
+/**
+ * Parameterized, single-match grounded context builder for Ask the Match & Innings Summaries.
+ * Strictly isolated to `matchSlug` — never mixes data across matches.
+ */
+export async function getGroundedMatchContext(
+  matchSlug: string,
+  inningsOverride?: number,
+): Promise<{ match: PersistedMatch; context: GroundedMatchContext }> {
+  const match =
+    matchSlug === 'demo' ? await ensureDemoMatch() : await getMatchBySlug(matchSlug);
+  if (!match) {
+    throw new AppError(`Match not found: ${matchSlug}`, 404, 'MATCH_NOT_FOUND');
+  }
+
+  const allBalls = await listBallsForMatch(match.id, 500);
+  const targetInnings = inningsOverride ?? Number(match.state_json?.innings ?? 1);
+  const inningsBalls = allBalls.filter((b) => b.innings === targetInnings);
+
+  const battingTeam =
+    inningsOverride === 2
+      ? match.state_json?.bowlingTeam || 'AUS'
+      : match.state_json?.battingTeam || 'IND';
+  const bowlingTeam =
+    inningsOverride === 2
+      ? match.state_json?.battingTeam || 'IND'
+      : match.state_json?.bowlingTeam || 'AUS';
+
+  const scoreboard = computeInningsScoreboard({
+    deliveries: inningsBalls.map(toDeliveryRecord),
+    innings: targetInnings,
+    battingTeam,
+    bowlingTeam,
+    target: targetInnings === 2 ? match.state_json?.target ?? null : null,
+  });
+
+  const currentOverIndex = Math.floor(scoreboard.legalBalls / 6);
+  const prevOverIndex = Math.max(0, currentOverIndex - 1);
+  const previousOverBalls = inningsBalls
+    .filter((b) => b.over_number === prevOverIndex)
+    .map((b) => ({
+      overBall: `${b.over_number}.${b.ball_number}`,
+      batter: b.batter_name,
+      bowler: b.bowler_name,
+      runsBatter: b.runs_batter,
+      runsExtras: b.runs_extras,
+      extraType: b.extra_type,
+      isWicket: b.is_wicket,
+      wicketType: b.wicket_type,
+    }));
+
+  const fours = inningsBalls.filter((b) => b.runs_batter === 4).length;
+  const sixes = inningsBalls.filter((b) => b.runs_batter === 6).length;
+
+  const sortedBatters = [...scoreboard.batters].sort((a, b) => b.runs - a.runs);
+  const sortedBowlers = [...scoreboard.bowlers].sort(
+    (a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded,
+  );
+
+  return {
+    match,
+    context: {
+      matchId: match.slug,
+      title: match.title,
+      format: match.format,
+      venue: match.venue,
+      status: match.status,
+      teamHome: match.team_home,
+      teamAway: match.team_away,
+      scoreboard,
+      previousOverBalls,
+      boundaries: {
+        fours,
+        sixes,
+        totalBoundaries: fours + sixes,
+      },
+      topRunScorer: sortedBatters[0]
+        ? {
+            name: sortedBatters[0].name,
+            runs: sortedBatters[0].runs,
+            balls: sortedBatters[0].balls,
+          }
+        : null,
+      topWicketTaker: sortedBowlers[0]
+        ? {
+            name: sortedBowlers[0].name,
+            wickets: sortedBowlers[0].wickets,
+            runsConceded: sortedBowlers[0].runsConceded,
+            overs: sortedBowlers[0].overs,
+          }
+        : null,
+      totalDeliveriesCommitted: inningsBalls.length,
+    },
+  };
+}
+
 export async function settlePredictions(params: {
   matchId: string;
   promptKey: string;
@@ -751,9 +972,9 @@ export async function createChatMessage(params: {
 }): Promise<PersistedChatMessage> {
   const pool = requirePool();
   const { rows } = await pool.query<PersistedChatMessage>(
-    `INSERT INTO public.chat_messages (match_id, user_id, display_name, body)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id, match_id, user_id, display_name, body, created_at`,
+    `INSERT INTO public.chat_messages (match_id, user_id, display_name, body, moderation_status)
+     VALUES ($1, $2, $3, $4, 'approved')
+     RETURNING id, match_id, user_id, display_name, body, moderation_status, created_at`,
     [params.matchId, params.userId, params.displayName, params.body],
   );
   return rows[0]!;
@@ -762,15 +983,39 @@ export async function createChatMessage(params: {
 export async function listChatMessages(
   matchId: string,
   limit = 60,
+  beforeIso?: string,
 ): Promise<PersistedChatMessage[]> {
   const pool = requirePool();
+  const safeLimit = Math.min(200, Math.max(1, limit));
+
+  if (beforeIso) {
+    const { rows } = await pool.query<PersistedChatMessage>(
+      `SELECT m.id, m.match_id, m.user_id, m.display_name,
+              COALESCE(p.username, m.display_name) AS username,
+              m.body, m.moderation_status, m.created_at
+       FROM public.chat_messages m
+       LEFT JOIN public.profiles p ON p.id = m.user_id
+       WHERE m.match_id = $1
+         AND m.moderation_status = 'approved'
+         AND m.created_at < $2::timestamptz
+       ORDER BY m.created_at DESC
+       LIMIT $3`,
+      [matchId, beforeIso, safeLimit],
+    );
+    return rows.reverse();
+  }
+
   const { rows } = await pool.query<PersistedChatMessage>(
-    `SELECT id, match_id, user_id, display_name, body, created_at
-     FROM public.chat_messages
-     WHERE match_id = $1
-     ORDER BY created_at DESC
+    `SELECT m.id, m.match_id, m.user_id, m.display_name,
+            COALESCE(p.username, m.display_name) AS username,
+            m.body, m.moderation_status, m.created_at
+     FROM public.chat_messages m
+     LEFT JOIN public.profiles p ON p.id = m.user_id
+     WHERE m.match_id = $1
+       AND m.moderation_status = 'approved'
+     ORDER BY m.created_at DESC
      LIMIT $2`,
-    [matchId, Math.min(200, Math.max(1, limit))],
+    [matchId, safeLimit],
   );
   return rows.reverse();
 }

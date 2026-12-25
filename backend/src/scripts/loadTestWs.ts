@@ -10,6 +10,7 @@ const MATCH_SLUG = 'demo';
 interface ClientTracker {
   id: number;
   receivedSeqs: number[];
+  latenciesMs: number[];
   duplicates: number;
   outOfOrder: number;
   lastSeq: number;
@@ -50,6 +51,10 @@ async function openClient(
           return;
         }
         seen.add(msg.seq);
+        if (msg.timestamp && !msg.data?.replayed) {
+          const latency = Math.max(0, Date.now() - Date.parse(msg.timestamp));
+          if (Number.isFinite(latency)) tracker.latenciesMs.push(latency);
+        }
         if (msg.seq < tracker.lastSeq) {
           tracker.outOfOrder += 1;
         }
@@ -122,6 +127,7 @@ async function main() {
       const tracker: ClientTracker = {
         id: idx + 1,
         receivedSeqs: [],
+        latenciesMs: [],
         duplicates: 0,
         outOfOrder: 0,
         lastSeq: 0,
@@ -235,6 +241,18 @@ async function main() {
   const totalReplayed = reconnectedClients.reduce((s, t) => s + t.replayedCount, 0);
   const expectedReplayed = selfTest ? RECONNECT_COUNT * offlineBalls : 0;
 
+  const totalExpectedDeliveries = TOTAL_CLIENTS * expectedMaxSeq;
+  const totalReceivedDeliveries = trackers.reduce((s, t) => s + t.receivedSeqs.length, 0);
+  const deliverySuccessRate =
+    totalExpectedDeliveries > 0
+      ? Number(((totalReceivedDeliveries / totalExpectedDeliveries) * 100).toFixed(2))
+      : 100;
+  const allLatencies = trackers.flatMap((t) => t.latenciesMs);
+  const avgLatencyMs =
+    allLatencies.length > 0
+      ? Number((allLatencies.reduce((a, b) => a + b, 0) / allLatencies.length).toFixed(2))
+      : 0;
+
   const passed =
     connectFailures === 0 &&
     totalDuplicates === 0 &&
@@ -245,8 +263,11 @@ async function main() {
   console.log('\n=== 50-CLIENT WEBSOCKET LOAD TEST REPORT ===');
   console.log(`Mode:                ${selfTest ? 'self-test (in-process hub + replay)' : 'live server'}`);
   console.log(`Clients:             ${TOTAL_CLIENTS}`);
+  console.log(`Successful connects: ${TOTAL_CLIENTS - connectFailures}`);
   console.log(`Connection failures: ${connectFailures}`);
   console.log(`Expected max seq:    ${expectedMaxSeq}`);
+  console.log(`Delivery success:    ${deliverySuccessRate}% (${totalReceivedDeliveries}/${totalExpectedDeliveries})`);
+  console.log(`Avg delivery latency:${avgLatencyMs} ms`);
   console.log(`Total missing balls: ${totalMissing}`);
   console.log(`Total duplicates:    ${totalDuplicates}`);
   console.log(`Out-of-order events: ${totalOutOfOrder}`);

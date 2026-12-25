@@ -1,7 +1,6 @@
 import { Radio, Send, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ASSISTANT_SUGGESTIONS } from '../../data/mockMatches';
-import { matchService } from '../../services/matchService';
+import { authorizedFetch } from '../../lib/realtime';
 import type { AssistantMessage, MatchDetail } from '../../types/cricket';
 import { Badge } from '../ui/Badge';
 
@@ -9,6 +8,15 @@ interface AskMatchPanelProps {
   match: MatchDetail;
   compact?: boolean;
 }
+
+const GROUNDED_SUGGESTIONS = [
+  'Who is currently batting?',
+  'What is the current run rate?',
+  'Who has taken the most wickets?',
+  'How many boundaries have been scored?',
+  'What happened in the previous over?',
+  'What will be the final score?',
+];
 
 function renderBoldText(text: string) {
   const parts = text.split(/(\*\*.*?\*\*)/g);
@@ -25,18 +33,14 @@ function renderBoldText(text: string) {
 }
 
 export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
+  const targetMatchId = match.isFeatured ? 'demo' : match.slug;
   const [messages, setMessages] = useState<AssistantMessage[]>([
     {
       id: 'welcome',
       role: 'assistant',
-      content: `I'm tracking **${match.homeTeam.code} vs ${match.awayTeam.code}** (${match.currentScore}, ${match.overs} ov). Ask about the chase equation, batter form, win edge, or projected total.`,
-      metricStrip: [
-        { label: 'Score', value: `${match.currentScore} (${match.overs})` },
-        { label: 'Target', value: match.target ? `${match.target}` : '—' },
-        { label: 'RRR', value: match.requiredRunRate ? match.requiredRunRate.toFixed(2) : '—' },
-      ],
+      content: `Ask anything about **${match.homeTeam.code} vs ${match.awayTeam.code}**. Answers are grounded strictly in live PostgreSQL match data via Gemini.`,
       timestamp: 'Ready',
-      isDemoReply: true,
+      isDemoReply: false,
     },
   ]);
   const [input, setInput] = useState('');
@@ -65,8 +69,32 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
     setThinking(true);
 
     try {
-      const reply = await matchService.askMatchAssistant(question, match);
-      setMessages((prev) => [...prev, reply]);
+      const res = await authorizedFetch('/api/ai/ask', {
+        method: 'POST',
+        body: JSON.stringify({ matchId: targetMatchId, question }),
+      });
+
+      const body = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        answer?: string;
+        refused?: boolean;
+        metricStrip?: Array<{ label: string; value: string }>;
+        error?: { message?: string };
+      };
+
+      if (!res.ok || !body.answer) {
+        throw new Error(body.error?.message || `Unable to answer right now (HTTP ${res.status}).`);
+      }
+
+      const replyMsg: AssistantMessage = {
+        id: `ai-${Date.now()}`,
+        role: 'assistant',
+        content: body.answer,
+        metricStrip: body.metricStrip,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        isDemoReply: false,
+      };
+      setMessages((prev) => [...prev, replyMsg]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to generate response right now.');
     } finally {
@@ -98,12 +126,12 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
             <p className="flex items-center gap-1.5 text-[11px] text-[#98A2B3]">
               <Radio className="h-3 w-3 text-[#39D98A]" />
               <span className="truncate">
-                Context: {match.homeTeam.code} vs {match.awayTeam.code} · {match.overs} ov
+                Grounded DB Context: {targetMatchId}
               </span>
             </p>
           </div>
         </div>
-        <Badge variant="demo">Demo AI Adapter</Badge>
+        <Badge variant="green" pulseDot>Gemini AI</Badge>
       </div>
 
       {/* Conversation Thread */}
@@ -141,9 +169,8 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
             </div>
 
             <span className="mt-1 px-1 text-[10px] text-[#667085]">
-              {msg.role === 'assistant' ? 'Match Analyst · ' : 'You · '}
+              {msg.role === 'assistant' ? 'Gemini Match Analyst · ' : 'You · '}
               {msg.timestamp}
-              {msg.isDemoReply ? ' · Demo response' : ''}
             </span>
           </div>
         ))}
@@ -159,7 +186,7 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
               className="h-1.5 w-1.5 rounded-full bg-[#C7F464] animate-typing-dot"
               style={{ animationDelay: '0.36s' }}
             />
-            <span className="ml-1.5 text-xs text-[#98A2B3]">Reading match context...</span>
+            <span className="ml-1.5 text-xs text-[#98A2B3]">Querying match data...</span>
           </div>
         ) : null}
 
@@ -175,7 +202,7 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
       {/* Suggested Chips + Input */}
       <div className="border-t border-white/[0.08] bg-[#0B101A]/90 p-3">
         <div className="mb-2.5 flex items-center gap-1.5 overflow-x-auto pb-1 kb-scroll">
-          {(compact ? ASSISTANT_SUGGESTIONS.slice(0, 3) : ASSISTANT_SUGGESTIONS).map((prompt) => (
+          {(compact ? GROUNDED_SUGGESTIONS.slice(0, 3) : GROUNDED_SUGGESTIONS).map((prompt) => (
             <button
               key={prompt}
               type="button"
@@ -193,7 +220,7 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about win probability, RRR, matchups..."
+            placeholder="Ask about batters, run rate, wickets..."
             aria-label="Ask the match assistant"
             className="h-10 flex-1 rounded-xl border border-white/10 bg-[#101622] px-3.5 text-sm text-[#F5F7FA] placeholder-[#667085] focus:border-[#C7F464]/50 focus:outline-none"
           />

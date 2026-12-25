@@ -37,7 +37,7 @@ export function ChatPage() {
 
       <div className="grid gap-6 lg:grid-cols-[1fr_300px]">
         <FanChatPanel
-          matchSlug={DEMO_FEATURED_MATCH.slug}
+          matchSlug="demo"
           matchLabel={`${DEMO_FEATURED_MATCH.homeTeam.code} vs ${DEMO_FEATURED_MATCH.awayTeam.code}`}
         />
 
