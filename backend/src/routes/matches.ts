@@ -5,16 +5,19 @@ import {
   createPrediction,
   ensureDemoMatch,
   getMatchBySlug,
+  getOverPredictionState,
   listBallsAfterSequence,
   listBallsForMatch,
   listChatMessages,
   listMatches,
   listUserPredictions,
+  submitOverPrediction,
 } from '../db/repository';
 import { AppError } from '../middleware/errorHandler';
 import { createRateLimit } from '../middleware/rateLimit';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/requireAuth';
+import { optionalAuth, requireAuth, type AuthenticatedRequest } from '../middleware/requireAuth';
 import { requireRole } from '../middleware/requireRole';
+import { DEFAULT_SCORING_CONFIG } from '../services/predictionScoring';
 import { wsHub } from '../services/wsHub';
 
 const router = Router();
@@ -22,6 +25,13 @@ const router = Router();
 const predictionSchema = z.object({
   promptKey: z.string().trim().min(1).max(80),
   choice: z.string().trim().min(1).max(80),
+});
+
+const overPredictionSchema = z.object({
+  innings: z.number().int().min(1).max(4),
+  overNumber: z.number().int().min(0).max(49),
+  predictedRuns: z.number().int().min(0).max(60),
+  predictedWicket: z.boolean().default(false),
 });
 
 const chatSchema = z.object({
@@ -106,6 +116,62 @@ router.get('/:slug/chat', async (req, res, next) => {
 });
 
 // --- Protected Fan Endpoints (verified Supabase JWT + role fan|admin) ---
+
+router.get(
+  '/:slug/predictions/state',
+  optionalAuth,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const match = await resolveMatchOr404(String(req.params.slug));
+      const state = await getOverPredictionState(match.id, req.authUser?.id);
+      res.status(200).json({
+        matchId: match.slug,
+        scoringConfig: DEFAULT_SCORING_CONFIG,
+        ...state,
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+router.post(
+  '/:slug/predictions/over',
+  requireAuth,
+  requireRole('fan', 'admin'),
+  predictionRateLimit,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const parsed = overPredictionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        next(
+          new AppError(
+            'Invalid over prediction payload.',
+            400,
+            'VALIDATION_ERROR',
+            parsed.error.flatten(),
+          ),
+        );
+        return;
+      }
+
+      const match = await resolveMatchOr404(String(req.params.slug));
+      // Authoritative identity comes ONLY from verified Supabase JWT context.
+      const prediction = await submitOverPrediction({
+        matchId: match.id,
+        userId: req.authUser!.id,
+        innings: parsed.data.innings,
+        overNumber: parsed.data.overNumber,
+        predictedRuns: parsed.data.predictedRuns,
+        predictedWicket: parsed.data.predictedWicket,
+      });
+
+      res.status(201).json({ prediction });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 router.get(
   '/:slug/predictions/me',

@@ -2,6 +2,7 @@ import { env } from '../config/env';
 import {
   commitDeliveryTransaction,
   ensureDemoMatch,
+  getLeaderboard,
   resetDemoMatch,
   type PersistedBall,
   type PersistedMatch,
@@ -339,6 +340,28 @@ class BallSimulator {
           { status: committed.match.status, scoreboard: committed.scoreboard },
           seq,
         );
+      }
+
+      if (committed.lockedOver) {
+        wsHub.broadcastToMatch(DEMO_MATCH_SLUG, 'prediction:locked', committed.lockedOver, seq);
+      }
+
+      if (committed.scoredOver) {
+        wsHub.broadcastToMatch(DEMO_MATCH_SLUG, 'prediction:scored', committed.scoredOver, seq);
+        try {
+          const [matchLeaderboard, overallLeaderboard] = await Promise.all([
+            getLeaderboard({ limit: 25, matchId: committed.match.id }),
+            getLeaderboard({ limit: 25 }),
+          ]);
+          wsHub.broadcastToMatch(
+            DEMO_MATCH_SLUG,
+            'leaderboard:update',
+            { matchSlug: DEMO_MATCH_SLUG, matchLeaderboard, overallLeaderboard },
+            seq,
+          );
+        } catch {
+          // Non-fatal: predictions are already safely scored in PostgreSQL
+        }
       }
 
       return committed;

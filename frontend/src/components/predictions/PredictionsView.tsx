@@ -10,6 +10,7 @@ import {
 } from 'recharts';
 import type { MatchDetail } from '../../types/cricket';
 import { Badge } from '../ui/Badge';
+import { OverPredictionsPanel } from './OverPredictionsPanel';
 import { PredictionPollCard } from './PredictionPollCard';
 import { WinProbabilityBar } from './WinProbabilityBar';
 
@@ -22,6 +23,9 @@ export function PredictionsView({ match }: PredictionsViewProps) {
 
   return (
     <div className="space-y-6 animate-fade-up">
+      {/* Live Persisted Over-by-Over Predictions (Phase 5) */}
+      <OverPredictionsPanel matchSlug="demo" />
+
       {/* Main Probability Panel */}
       <div className="rounded-2xl border border-white/[0.08] bg-[#101622] p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-4">

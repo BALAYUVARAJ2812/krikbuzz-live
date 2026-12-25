@@ -6,6 +6,11 @@ import {
   type DeliveryRecord,
   type ExtraType,
 } from '../services/cricketScoring';
+import {
+  computeActualOverResult,
+  scoreOverPrediction,
+  type ActualOverResult,
+} from '../services/predictionScoring';
 import { getDatabasePool, isDatabaseConfigured } from './pool';
 
 export interface PersistedMatch {
@@ -58,9 +63,46 @@ export interface PersistedPrediction {
   user_id: string;
   prompt_key: string;
   choice: string;
+  innings: number;
+  over_number: number | null;
+  predicted_runs: number | null;
+  predicted_wicket: boolean;
+  actual_runs: number | null;
+  actual_wickets: number | null;
+  status: 'pending' | 'locked' | 'scored';
+  is_correct: boolean | null;
   outcome: 'pending' | 'won' | 'lost' | 'void';
   points_awarded: number;
+  locked_at: string | null;
+  scored_at: string | null;
   created_at: string;
+}
+
+export interface LockedOverEvent {
+  innings: number;
+  overNumber: number;
+  lockedCount: number;
+}
+
+export interface ScoredOverEvent {
+  innings: number;
+  overNumber: number;
+  actual: ActualOverResult;
+  scoredCount: number;
+  winnersCount: number;
+}
+
+export interface LeaderboardRow {
+  rank: number;
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  points: number;
+  total_predictions: number;
+  total_settled: number;
+  total_won: number;
+  accuracy_pct: number;
 }
 
 export const INITIAL_DEMO_SCOREBOARD: ComputedScoreboard = computeInningsScoreboard({
@@ -251,7 +293,13 @@ export interface CommitDeliveryInput {
 export async function commitDeliveryTransaction(
   matchId: string,
   input: CommitDeliveryInput,
-): Promise<{ ball: PersistedBall; match: PersistedMatch; scoreboard: ComputedScoreboard }> {
+): Promise<{
+  ball: PersistedBall;
+  match: PersistedMatch;
+  scoreboard: ComputedScoreboard;
+  lockedOver: LockedOverEvent | null;
+  scoredOver: ScoredOverEvent | null;
+}> {
   const pool = requirePool();
   const client = await pool.connect();
 
@@ -306,14 +354,111 @@ export async function commitDeliveryTransaction(
       [matchId, input.innings],
     );
 
+    const deliveryRecords = inningsRows.rows.map(normalizeBallRow).map(toDeliveryRecord);
+
     const scoreboard = computeInningsScoreboard({
-      deliveries: inningsRows.rows.map(normalizeBallRow).map(toDeliveryRecord),
+      deliveries: deliveryRecords,
       innings: input.innings,
       battingTeam: input.battingTeam,
       bowlingTeam: input.bowlingTeam,
       maxBalls: input.maxBalls ?? 120,
       target: input.target,
     });
+
+    // Automatic over-start locking: triggered on the first legal delivery of an over.
+    let lockedOver: LockedOverEvent | null = null;
+    if (isLegal && input.ballNumber === 1) {
+      const lockPredRes = await client.query(
+        `UPDATE public.predictions
+         SET status = 'locked',
+             locked_at = COALESCE(locked_at, NOW())
+         WHERE match_id = $1 AND innings = $2 AND over_number = $3 AND status = 'pending'`,
+        [matchId, input.innings, input.overNumber],
+      );
+      lockedOver = {
+        innings: input.innings,
+        overNumber: input.overNumber,
+        lockedCount: lockPredRes.rowCount ?? 0,
+      };
+    }
+
+    // Automatic over-complete scoring (or innings completion) — strictly guarded by scored_at IS NULL.
+    let scoredOver: ScoredOverEvent | null = null;
+    const actualOver = computeActualOverResult(deliveryRecords, input.innings, input.overNumber);
+    const inningsEnded = scoreboard.status === 'innings_break' || scoreboard.status === 'completed';
+
+    if (actualOver.isComplete || inningsEnded) {
+      const pendingRows = await client.query<{
+        id: string;
+        user_id: string;
+        predicted_runs: number;
+        predicted_wicket: boolean;
+      }>(
+        `SELECT id, user_id, predicted_runs, predicted_wicket
+         FROM public.predictions
+         WHERE match_id = $1
+           AND innings = $2
+           AND over_number = $3
+           AND status IN ('pending', 'locked')
+           AND scored_at IS NULL
+         FOR UPDATE`,
+        [matchId, input.innings, input.overNumber],
+      );
+
+      let winnersCount = 0;
+      for (const pred of pendingRows.rows) {
+        const result = scoreOverPrediction(
+          {
+            predictedRuns: Number(pred.predicted_runs ?? 0),
+            predictedWicket: Boolean(pred.predicted_wicket),
+          },
+          actualOver,
+        );
+
+        await client.query(
+          `UPDATE public.predictions
+           SET actual_runs = $2,
+               actual_wickets = $3,
+               points_awarded = $4,
+               is_correct = $5,
+               outcome = $6,
+               status = 'scored',
+               locked_at = COALESCE(locked_at, NOW()),
+               scored_at = NOW()
+           WHERE id = $1 AND scored_at IS NULL`,
+          [
+            pred.id,
+            actualOver.actualRuns,
+            actualOver.actualWickets,
+            result.pointsAwarded,
+            result.isCorrect,
+            result.outcome,
+          ],
+        );
+
+        if (result.pointsAwarded > 0) {
+          await client.query(
+            `UPDATE public.profiles
+             SET points = points + $1,
+                 updated_at = NOW()
+             WHERE id = $2`,
+            [result.pointsAwarded, pred.user_id],
+          );
+        }
+
+        if (result.isCorrect) winnersCount += 1;
+      }
+
+      if (pendingRows.rows.length > 0) {
+        scoredOver = {
+          innings: input.innings,
+          overNumber: input.overNumber,
+          actual: actualOver,
+          scoredCount: pendingRows.rows.length,
+          winnersCount,
+        };
+      }
+    }
 
     const matchUpdate = await client.query<PersistedMatch>(
       `UPDATE public.matches
@@ -332,6 +477,8 @@ export async function commitDeliveryTransaction(
       ball: committedBall,
       match: normalizeMatchRow(matchUpdate.rows[0]!),
       scoreboard,
+      lockedOver,
+      scoredOver,
     };
   } catch (error) {
     await client.query('ROLLBACK');
@@ -397,16 +544,157 @@ export async function createPrediction(params: {
   return rows[0];
 }
 
+export async function submitOverPrediction(params: {
+  matchId: string;
+  userId: string;
+  innings: number;
+  overNumber: number;
+  predictedRuns: number;
+  predictedWicket: boolean;
+}): Promise<PersistedPrediction> {
+  const pool = requirePool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // Lock the match row so simultaneous prediction submission and over-start serialize safely.
+    const matchRes = await client.query<{ status: string; state_json: ComputedScoreboard }>(
+      `SELECT status, state_json FROM public.matches WHERE id = $1 FOR UPDATE`,
+      [params.matchId],
+    );
+    const matchRow = matchRes.rows[0];
+    if (!matchRow) {
+      throw new AppError('Match not found.', 404, 'MATCH_NOT_FOUND');
+    }
+    if (matchRow.status === 'completed') {
+      throw new AppError('Match is already completed; predictions are closed.', 409, 'MATCH_COMPLETED');
+    }
+
+    const currentInnings = Number(matchRow.state_json?.innings ?? 1);
+    if (params.innings < currentInnings) {
+      throw new AppError(
+        `Innings ${params.innings} has already concluded; predictions are locked.`,
+        409,
+        'OVER_LOCKED',
+      );
+    }
+
+    // Backend source-of-truth lock: check if ANY legal delivery of this over has been committed.
+    const startedRes = await client.query<{ exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM public.balls
+         WHERE match_id = $1 AND innings = $2 AND over_number = $3 AND is_legal = TRUE
+       ) AS exists`,
+      [params.matchId, params.innings, params.overNumber],
+    );
+    if (startedRes.rows[0]?.exists) {
+      throw new AppError(
+        `Over ${params.overNumber + 1} (Innings ${params.innings}) has already started and is locked.`,
+        409,
+        'OVER_LOCKED',
+      );
+    }
+
+    const promptKey = `over_${params.innings}_${params.overNumber}`;
+    const choice = `${params.predictedRuns} runs${params.predictedWicket ? ' + W' : ''}`;
+
+    const inserted = await client.query<PersistedPrediction>(
+      `INSERT INTO public.predictions (
+         match_id, user_id, prompt_key, choice,
+         innings, over_number, predicted_runs, predicted_wicket,
+         status, outcome, points_awarded
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', 'pending', 0)
+       RETURNING id, match_id, user_id, prompt_key, choice,
+                 innings, over_number, predicted_runs, predicted_wicket,
+                 actual_runs, actual_wickets, status, is_correct, outcome,
+                 points_awarded, locked_at, scored_at, created_at`,
+      [
+        params.matchId,
+        params.userId,
+        promptKey,
+        choice,
+        params.innings,
+        params.overNumber,
+        params.predictedRuns,
+        params.predictedWicket,
+      ],
+    );
+
+    await client.query('COMMIT');
+    return inserted.rows[0]!;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    const pgCode = (error as { code?: string })?.code;
+    if (pgCode === '23505') {
+      throw new AppError(
+        `You already submitted a prediction for Over ${params.overNumber + 1} (Innings ${params.innings}).`,
+        409,
+        'DUPLICATE_PREDICTION',
+      );
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getOverPredictionState(matchId: string, userId?: string) {
+  const pool = requirePool();
+  const matchRes = await pool.query<{ status: string; state_json: ComputedScoreboard }>(
+    `SELECT status, state_json FROM public.matches WHERE id = $1 LIMIT 1`,
+    [matchId],
+  );
+  const matchRow = matchRes.rows[0];
+  if (!matchRow) {
+    throw new AppError('Match not found.', 404, 'MATCH_NOT_FOUND');
+  }
+
+  const currentInnings = Number(matchRow.state_json?.innings ?? 1);
+  const legalBalls = Number(matchRow.state_json?.legalBalls ?? 0);
+  const currentOverIndex = Math.floor(legalBalls / 6);
+  const currentBallInOver = legalBalls % 6;
+
+  // Next open over is the current over ONLY if no legal delivery has been bowled in it yet.
+  const nextOpenOver = currentBallInOver === 0 ? currentOverIndex : currentOverIndex + 1;
+
+  const startedOversRes = await pool.query<{ innings: number; over_number: number }>(
+    `SELECT DISTINCT innings, over_number
+     FROM public.balls
+     WHERE match_id = $1 AND is_legal = TRUE
+     ORDER BY innings ASC, over_number ASC`,
+    [matchId],
+  );
+
+  const userPredictions = userId ? await listUserPredictions(matchId, userId) : [];
+
+  return {
+    matchStatus: matchRow.status,
+    currentInnings,
+    currentOverIndex,
+    nextOpenOver: Math.min(19, nextOpenOver),
+    lockedOvers: startedOversRes.rows.map((r) => ({
+      innings: Number(r.innings),
+      overNumber: Number(r.over_number),
+    })),
+    predictions: userPredictions,
+  };
+}
+
 export async function listUserPredictions(
   matchId: string,
   userId: string,
 ): Promise<PersistedPrediction[]> {
   const pool = requirePool();
   const { rows } = await pool.query<PersistedPrediction>(
-    `SELECT id, match_id, user_id, prompt_key, choice, outcome, points_awarded, created_at
+    `SELECT id, match_id, user_id, prompt_key, choice,
+            innings, over_number, predicted_runs, predicted_wicket,
+            actual_runs, actual_wickets, status, is_correct, outcome,
+            points_awarded, locked_at, scored_at, created_at
      FROM public.predictions
      WHERE match_id = $1 AND user_id = $2
-     ORDER BY created_at DESC`,
+     ORDER BY innings DESC, over_number DESC NULLS LAST, created_at DESC`,
     [matchId, userId],
   );
   return rows;
@@ -498,31 +786,73 @@ export async function deleteChatMessage(messageId: string): Promise<PersistedCha
   return rows[0] ?? null;
 }
 
-export async function getLeaderboard(limit = 25) {
+export async function getLeaderboard(
+  options: { limit?: number; matchId?: string } = {},
+): Promise<LeaderboardRow[]> {
   const pool = requirePool();
-  const { rows } = await pool.query(
-    `SELECT
-       p.id,
-       p.username,
-       p.display_name,
-       p.avatar_url,
-       p.points,
-       COUNT(pr.id) FILTER (WHERE pr.outcome IN ('won', 'lost'))::int AS total_settled,
-       COUNT(pr.id) FILTER (WHERE pr.outcome = 'won')::int AS total_won,
+  const safeLimit = Math.min(100, Math.max(1, options.limit ?? 25));
+
+  if (options.matchId) {
+    const { rows } = await pool.query<LeaderboardRow>(
+      `WITH stats AS (
+         SELECT
+           p.id,
+           p.username,
+           p.display_name,
+           p.avatar_url,
+           p.created_at,
+           COALESCE(SUM(pr.points_awarded), 0)::int AS points,
+           COUNT(pr.id)::int AS total_predictions,
+           COUNT(pr.id) FILTER (WHERE pr.status = 'scored' OR pr.outcome IN ('won', 'lost'))::int AS total_settled,
+           COUNT(pr.id) FILTER (WHERE pr.is_correct = TRUE OR pr.outcome = 'won')::int AS total_won
+         FROM public.profiles p
+         LEFT JOIN public.predictions pr
+           ON pr.user_id = p.id AND pr.match_id = $1
+         GROUP BY p.id
+         HAVING COUNT(pr.id) > 0
+       )
+       SELECT
+         RANK() OVER (ORDER BY points DESC, total_won DESC, created_at ASC)::int AS rank,
+         id, username, display_name, avatar_url, points, total_predictions, total_settled, total_won,
+         CASE
+           WHEN total_settled = 0 THEN 0
+           ELSE ROUND((total_won::numeric / total_settled::numeric) * 100, 1)::float8
+         END AS accuracy_pct
+       FROM stats
+       ORDER BY rank ASC, created_at ASC
+       LIMIT $2`,
+      [options.matchId, safeLimit],
+    );
+    return rows;
+  }
+
+  const { rows } = await pool.query<LeaderboardRow>(
+    `WITH stats AS (
+       SELECT
+         p.id,
+         p.username,
+         p.display_name,
+         p.avatar_url,
+         p.created_at,
+         p.points::int AS points,
+         COUNT(pr.id)::int AS total_predictions,
+         COUNT(pr.id) FILTER (WHERE pr.status = 'scored' OR pr.outcome IN ('won', 'lost'))::int AS total_settled,
+         COUNT(pr.id) FILTER (WHERE pr.is_correct = TRUE OR pr.outcome = 'won')::int AS total_won
+       FROM public.profiles p
+       LEFT JOIN public.predictions pr ON pr.user_id = p.id
+       GROUP BY p.id
+     )
+     SELECT
+       RANK() OVER (ORDER BY points DESC, total_won DESC, created_at ASC)::int AS rank,
+       id, username, display_name, avatar_url, points, total_predictions, total_settled, total_won,
        CASE
-         WHEN COUNT(pr.id) FILTER (WHERE pr.outcome IN ('won', 'lost')) = 0 THEN 0
-         ELSE ROUND(
-           (COUNT(pr.id) FILTER (WHERE pr.outcome = 'won')::numeric /
-            COUNT(pr.id) FILTER (WHERE pr.outcome IN ('won', 'lost'))::numeric) * 100,
-           1
-         )
+         WHEN total_settled = 0 THEN 0
+         ELSE ROUND((total_won::numeric / total_settled::numeric) * 100, 1)::float8
        END AS accuracy_pct
-     FROM public.profiles p
-     LEFT JOIN public.predictions pr ON pr.user_id = p.id
-     GROUP BY p.id
-     ORDER BY p.points DESC, accuracy_pct DESC, p.created_at ASC
+     FROM stats
+     ORDER BY rank ASC, created_at ASC
      LIMIT $1`,
-    [Math.min(100, Math.max(1, limit))],
+    [safeLimit],
   );
   return rows;
 }

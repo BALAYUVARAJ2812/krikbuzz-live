@@ -1,7 +1,23 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 
-dotenv.config();
+// Resolve env files deterministically regardless of whether commands run from repo root or `backend/`.
+const backendRoot = path.resolve(__dirname, '../..');
+const repoRoot = path.resolve(backendRoot, '..');
+const envCandidates = [
+  path.join(backendRoot, '.env.local'),
+  path.join(backendRoot, '.env'),
+  path.join(repoRoot, '.env.local'),
+  path.join(repoRoot, '.env'),
+];
+
+for (const candidate of envCandidates) {
+  if (fs.existsSync(candidate)) {
+    dotenv.config({ path: candidate, override: false });
+  }
+}
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),

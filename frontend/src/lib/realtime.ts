@@ -13,7 +13,9 @@ export interface WsServerEvent<T = unknown> {
     | 'replay:complete'
     | 'chat:message'
     | 'chat:deleted'
+    | 'prediction:locked'
     | 'prediction:scored'
+    | 'leaderboard:update'
     | 'simulator:status';
   matchId?: string;
   seq?: number;

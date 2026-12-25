@@ -24,7 +24,9 @@ export type WsEventType =
   | 'replay:complete'
   | 'chat:message'
   | 'chat:deleted'
+  | 'prediction:locked'
   | 'prediction:scored'
+  | 'leaderboard:update'
   | 'simulator:status';
 
 export interface WsEnvelope<T = unknown> {
