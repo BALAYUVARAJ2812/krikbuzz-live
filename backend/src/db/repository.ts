@@ -1,22 +1,12 @@
 import { AppError } from '../middleware/errorHandler';
+import {
+  computeInningsScoreboard,
+  isLegalDelivery,
+  type ComputedScoreboard,
+  type DeliveryRecord,
+  type ExtraType,
+} from '../services/cricketScoring';
 import { getDatabasePool, isDatabaseConfigured } from './pool';
-
-export interface DemoMatchState {
-  runs: number;
-  wickets: number;
-  legalBalls: number;
-  innings: number;
-  target: number;
-  overs: string;
-  runRate: number;
-  requiredRunRate: number;
-  runsNeeded: number;
-  ballsRemaining: number;
-  battingTeam: string;
-  bowlingTeam: string;
-  lastBallLabel: string;
-  statusLine: string;
-}
 
 export interface PersistedMatch {
   id: string;
@@ -28,7 +18,8 @@ export interface PersistedMatch {
   venue: string | null;
   status: 'scheduled' | 'live' | 'innings_break' | 'completed';
   is_demo: boolean;
-  state_json: DemoMatchState;
+  last_sequence: number;
+  state_json: ComputedScoreboard;
   started_at: string | null;
   updated_at: string;
 }
@@ -36,6 +27,7 @@ export interface PersistedMatch {
 export interface PersistedBall {
   id: string;
   match_id: string;
+  sequence_number: number;
   innings: number;
   over_number: number;
   ball_number: number;
@@ -43,7 +35,8 @@ export interface PersistedBall {
   bowler_name: string;
   runs_batter: number;
   runs_extras: number;
-  extra_type: 'wide' | 'no_ball' | 'bye' | 'leg_bye' | 'penalty' | null;
+  extra_type: ExtraType;
+  is_legal: boolean;
   is_wicket: boolean;
   wicket_type: string | null;
   commentary: string | null;
@@ -70,22 +63,14 @@ export interface PersistedPrediction {
   created_at: string;
 }
 
-export const INITIAL_DEMO_STATE: DemoMatchState = {
-  runs: 0,
-  wickets: 0,
-  legalBalls: 0,
+export const INITIAL_DEMO_SCOREBOARD: ComputedScoreboard = computeInningsScoreboard({
+  deliveries: [],
   innings: 1,
-  target: 185,
-  overs: '0.0',
-  runRate: 0,
-  requiredRunRate: 9.25,
-  runsNeeded: 185,
-  ballsRemaining: 120,
   battingTeam: 'IND',
   bowlingTeam: 'AUS',
-  lastBallLabel: 'Ready',
-  statusLine: 'Demo match ready to start',
-};
+  maxBalls: 120,
+  target: null,
+});
 
 function requirePool() {
   if (!isDatabaseConfigured()) {
@@ -98,24 +83,55 @@ function requirePool() {
   return getDatabasePool();
 }
 
-export function formatOvers(legalBalls: number): string {
-  const completedOvers = Math.floor(legalBalls / 6);
-  const ballsInOver = legalBalls % 6;
-  return `${completedOvers}.${ballsInOver}`;
+export function toDeliveryRecord(row: PersistedBall): DeliveryRecord {
+  return {
+    sequenceNumber: Number(row.sequence_number),
+    innings: Number(row.innings),
+    overNumber: Number(row.over_number),
+    ballNumber: Number(row.ball_number),
+    batterName: row.batter_name,
+    bowlerName: row.bowler_name,
+    runsBatter: Number(row.runs_batter),
+    runsExtras: Number(row.runs_extras),
+    extraType: row.extra_type,
+    isLegal: Boolean(row.is_legal),
+    isWicket: Boolean(row.is_wicket),
+    wicketType: row.wicket_type,
+    commentary: row.commentary,
+  };
+}
+
+function normalizeMatchRow(row: PersistedMatch): PersistedMatch {
+  return {
+    ...row,
+    last_sequence: Number(row.last_sequence ?? 0),
+  };
+}
+
+function normalizeBallRow(row: PersistedBall): PersistedBall {
+  return {
+    ...row,
+    sequence_number: Number(row.sequence_number),
+    innings: Number(row.innings),
+    over_number: Number(row.over_number),
+    ball_number: Number(row.ball_number),
+    runs_batter: Number(row.runs_batter),
+    runs_extras: Number(row.runs_extras),
+  };
 }
 
 export async function ensureDemoMatch(): Promise<PersistedMatch> {
   const pool = requirePool();
 
   await pool.query(
-    `INSERT INTO public.matches (slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at)
-     VALUES ($1, $2, 'T20', 'India', 'Australia', 'M. Chinnaswamy Stadium, Bengaluru', 'live', TRUE, $3::jsonb, NOW())
+    `INSERT INTO public.matches (slug, title, format, team_home, team_away, venue, status, is_demo, last_sequence, state_json, started_at)
+     VALUES ($1, $2, 'T20', 'India', 'Australia', 'M. Chinnaswamy Stadium, Bengaluru', 'live', TRUE, 0, $3::jsonb, NOW())
      ON CONFLICT (slug) DO NOTHING`,
-    ['demo', 'India vs Australia — Always-Live Demo T20', JSON.stringify(INITIAL_DEMO_STATE)],
+    ['demo', 'India vs Australia — Always-Live Demo T20', JSON.stringify(INITIAL_DEMO_SCOREBOARD)],
   );
 
   const { rows } = await pool.query<PersistedMatch>(
-    `SELECT id, slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at, updated_at
+    `SELECT id, slug, title, format, team_home, team_away, venue, status, is_demo, last_sequence, state_json, started_at, updated_at
      FROM public.matches
      WHERE slug = $1
      LIMIT 1`,
@@ -126,29 +142,29 @@ export async function ensureDemoMatch(): Promise<PersistedMatch> {
     throw new AppError('Failed to initialize demo match record.', 500, 'DEMO_MATCH_ERROR');
   }
 
-  return rows[0];
+  return normalizeMatchRow(rows[0]);
 }
 
 export async function listMatches(): Promise<PersistedMatch[]> {
   const pool = requirePool();
   const { rows } = await pool.query<PersistedMatch>(
-    `SELECT id, slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at, updated_at
+    `SELECT id, slug, title, format, team_home, team_away, venue, status, is_demo, last_sequence, state_json, started_at, updated_at
      FROM public.matches
      ORDER BY is_demo DESC, created_at DESC`,
   );
-  return rows;
+  return rows.map(normalizeMatchRow);
 }
 
 export async function getMatchBySlug(slug: string): Promise<PersistedMatch | null> {
   const pool = requirePool();
   const { rows } = await pool.query<PersistedMatch>(
-    `SELECT id, slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at, updated_at
+    `SELECT id, slug, title, format, team_home, team_away, venue, status, is_demo, last_sequence, state_json, started_at, updated_at
      FROM public.matches
      WHERE slug = $1
      LIMIT 1`,
     [slug],
   );
-  return rows[0] ?? null;
+  return rows[0] ? normalizeMatchRow(rows[0]) : null;
 }
 
 export async function updateMatchMetadata(
@@ -163,27 +179,50 @@ export async function updateMatchMetadata(
          title = COALESCE($4, title),
          updated_at = NOW()
      WHERE slug = $1
-     RETURNING id, slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at, updated_at`,
+     RETURNING id, slug, title, format, team_home, team_away, venue, status, is_demo, last_sequence, state_json, started_at, updated_at`,
     [slug, updates.status ?? null, updates.venue ?? null, updates.title ?? null],
   );
-  return rows[0] ?? null;
+  return rows[0] ? normalizeMatchRow(rows[0]) : null;
 }
 
-export async function listBallsForMatch(matchId: string, limit = 120): Promise<PersistedBall[]> {
+export async function listBallsForMatch(matchId: string, limit = 300): Promise<PersistedBall[]> {
   const pool = requirePool();
   const { rows } = await pool.query<PersistedBall>(
-    `SELECT id, match_id, innings, over_number, ball_number, batter_name, bowler_name,
-            runs_batter, runs_extras, extra_type, is_wicket, wicket_type, commentary, created_at
+    `SELECT id, match_id, sequence_number, innings, over_number, ball_number, batter_name, bowler_name,
+            runs_batter, runs_extras, extra_type, is_legal, is_wicket, wicket_type, commentary, created_at
      FROM public.balls
      WHERE match_id = $1
-     ORDER BY innings ASC, over_number ASC, ball_number ASC
+     ORDER BY sequence_number ASC
      LIMIT $2`,
-    [matchId, Math.min(300, Math.max(1, limit))],
+    [matchId, Math.min(500, Math.max(1, limit))],
   );
-  return rows;
+  return rows.map(normalizeBallRow);
 }
 
-export interface NewBallInput {
+/**
+ * Fetches all committed deliveries strictly after `afterSequence` in ascending sequence order.
+ * Powers deterministic reconnection and missed-ball replay.
+ */
+export async function listBallsAfterSequence(
+  matchId: string,
+  afterSequence: number,
+  limit = 200,
+): Promise<PersistedBall[]> {
+  const pool = requirePool();
+  const safeAfter = Math.max(0, Math.floor(afterSequence));
+  const { rows } = await pool.query<PersistedBall>(
+    `SELECT id, match_id, sequence_number, innings, over_number, ball_number, batter_name, bowler_name,
+            runs_batter, runs_extras, extra_type, is_legal, is_wicket, wicket_type, commentary, created_at
+     FROM public.balls
+     WHERE match_id = $1 AND sequence_number > $2
+     ORDER BY sequence_number ASC
+     LIMIT $3`,
+    [matchId, safeAfter, Math.min(500, Math.max(1, limit))],
+  );
+  return rows.map(normalizeBallRow);
+}
+
+export interface CommitDeliveryInput {
   innings: number;
   overNumber: number;
   ballNumber: number;
@@ -191,39 +230,56 @@ export interface NewBallInput {
   bowlerName: string;
   runsBatter: number;
   runsExtras: number;
-  extraType: PersistedBall['extra_type'];
+  extraType: ExtraType;
   isWicket: boolean;
   wicketType: string | null;
   commentary: string;
-  nextState: DemoMatchState;
-  nextStatus: PersistedMatch['status'];
+  battingTeam: string;
+  bowlingTeam: string;
+  target: number | null;
+  maxBalls?: number;
 }
 
 /**
- * Atomic transaction: persists the ball (deduplicating via UNIQUE constraint)
- * and updates the match score ONLY if the ball insert succeeded.
+ * Concurrency-safe atomic commit:
+ * 1. Locks the match row (`FOR UPDATE`) so concurrent writers strictly serialize sequence assignment.
+ * 2. Assigns `sequence_number = last_sequence + 1` (never duplicate, never gap on rollback).
+ * 3. Inserts the delivery row with `is_legal` derived from `cricketScoring`.
+ * 4. Recomputes the authoritative scoreboard via `computeInningsScoreboard` (single source of truth).
+ * 5. Updates `matches.last_sequence`, `state_json`, and `status` in the same transaction.
  */
-export async function persistBallAndUpdateMatch(
+export async function commitDeliveryTransaction(
   matchId: string,
-  input: NewBallInput,
-): Promise<{ ball: PersistedBall; match: PersistedMatch; duplicate: boolean }> {
+  input: CommitDeliveryInput,
+): Promise<{ ball: PersistedBall; match: PersistedMatch; scoreboard: ComputedScoreboard }> {
   const pool = requirePool();
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
 
-    const insertResult = await client.query<PersistedBall>(
+    const lockRes = await client.query<{ last_sequence: string }>(
+      `SELECT last_sequence FROM public.matches WHERE id = $1 FOR UPDATE`,
+      [matchId],
+    );
+    if (!lockRes.rows[0]) {
+      throw new AppError('Match not found.', 404, 'MATCH_NOT_FOUND');
+    }
+
+    const nextSeq = Number(lockRes.rows[0].last_sequence) + 1;
+    const isLegal = isLegalDelivery(input.extraType);
+
+    const ballInsert = await client.query<PersistedBall>(
       `INSERT INTO public.balls (
-         match_id, innings, over_number, ball_number, batter_name, bowler_name,
-         runs_batter, runs_extras, extra_type, is_wicket, wicket_type, commentary
+         match_id, sequence_number, innings, over_number, ball_number, batter_name, bowler_name,
+         runs_batter, runs_extras, extra_type, is_legal, is_wicket, wicket_type, commentary
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-       ON CONFLICT (match_id, innings, over_number, ball_number) DO NOTHING
-       RETURNING id, match_id, innings, over_number, ball_number, batter_name, bowler_name,
-                 runs_batter, runs_extras, extra_type, is_wicket, wicket_type, commentary, created_at`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       RETURNING id, match_id, sequence_number, innings, over_number, ball_number, batter_name, bowler_name,
+                 runs_batter, runs_extras, extra_type, is_legal, is_wicket, wicket_type, commentary, created_at`,
       [
         matchId,
+        nextSeq,
         input.innings,
         input.overNumber,
         input.ballNumber,
@@ -232,49 +288,50 @@ export async function persistBallAndUpdateMatch(
         input.runsBatter,
         input.runsExtras,
         input.extraType,
+        isLegal,
         input.isWicket,
         input.wicketType,
         input.commentary,
       ],
     );
 
-    if (!insertResult.rows[0]) {
-      const existingBall = await client.query<PersistedBall>(
-        `SELECT id, match_id, innings, over_number, ball_number, batter_name, bowler_name,
-                runs_batter, runs_extras, extra_type, is_wicket, wicket_type, commentary, created_at
-         FROM public.balls
-         WHERE match_id = $1 AND innings = $2 AND over_number = $3 AND ball_number = $4
-         LIMIT 1`,
-        [matchId, input.innings, input.overNumber, input.ballNumber],
-      );
-      const currentMatch = await client.query<PersistedMatch>(
-        `SELECT id, slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at, updated_at
-         FROM public.matches WHERE id = $1`,
-        [matchId],
-      );
-      await client.query('COMMIT');
-      return {
-        ball: existingBall.rows[0]!,
-        match: currentMatch.rows[0]!,
-        duplicate: true,
-      };
-    }
+    const committedBall = normalizeBallRow(ballInsert.rows[0]!);
 
-    const matchResult = await client.query<PersistedMatch>(
+    const inningsRows = await client.query<PersistedBall>(
+      `SELECT id, match_id, sequence_number, innings, over_number, ball_number, batter_name, bowler_name,
+              runs_batter, runs_extras, extra_type, is_legal, is_wicket, wicket_type, commentary, created_at
+       FROM public.balls
+       WHERE match_id = $1 AND innings = $2
+       ORDER BY sequence_number ASC`,
+      [matchId, input.innings],
+    );
+
+    const scoreboard = computeInningsScoreboard({
+      deliveries: inningsRows.rows.map(normalizeBallRow).map(toDeliveryRecord),
+      innings: input.innings,
+      battingTeam: input.battingTeam,
+      bowlingTeam: input.bowlingTeam,
+      maxBalls: input.maxBalls ?? 120,
+      target: input.target,
+    });
+
+    const matchUpdate = await client.query<PersistedMatch>(
       `UPDATE public.matches
-       SET state_json = $2::jsonb,
-           status = $3,
+       SET last_sequence = $2,
+           state_json = $3::jsonb,
+           status = $4,
            updated_at = NOW()
        WHERE id = $1
-       RETURNING id, slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at, updated_at`,
-      [matchId, JSON.stringify(input.nextState), input.nextStatus],
+       RETURNING id, slug, title, format, team_home, team_away, venue, status, is_demo, last_sequence, state_json, started_at, updated_at`,
+      [matchId, nextSeq, JSON.stringify(scoreboard), scoreboard.status],
     );
 
     await client.query('COMMIT');
+
     return {
-      ball: insertResult.rows[0],
-      match: matchResult.rows[0]!,
-      duplicate: false,
+      ball: committedBall,
+      match: normalizeMatchRow(matchUpdate.rows[0]!),
+      scoreboard,
     };
   } catch (error) {
     await client.query('ROLLBACK');
@@ -293,16 +350,17 @@ export async function resetDemoMatch(matchId: string): Promise<PersistedMatch> {
     await client.query('DELETE FROM public.balls WHERE match_id = $1', [matchId]);
     const { rows } = await client.query<PersistedMatch>(
       `UPDATE public.matches
-       SET state_json = $2::jsonb,
+       SET last_sequence = 0,
+           state_json = $2::jsonb,
            status = 'live',
            started_at = NOW(),
            updated_at = NOW()
        WHERE id = $1
-       RETURNING id, slug, title, format, team_home, team_away, venue, status, is_demo, state_json, started_at, updated_at`,
-      [matchId, JSON.stringify(INITIAL_DEMO_STATE)],
+       RETURNING id, slug, title, format, team_home, team_away, venue, status, is_demo, last_sequence, state_json, started_at, updated_at`,
+      [matchId, JSON.stringify(INITIAL_DEMO_SCOREBOARD)],
     );
     await client.query('COMMIT');
-    return rows[0]!;
+    return normalizeMatchRow(rows[0]!);
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -329,7 +387,11 @@ export async function createPrediction(params: {
   );
 
   if (!rows[0]) {
-    throw new AppError('This prediction is already settled and cannot be modified.', 409, 'PREDICTION_LOCKED');
+    throw new AppError(
+      'This prediction is already settled and cannot be modified.',
+      409,
+      'PREDICTION_LOCKED',
+    );
   }
 
   return rows[0];
@@ -350,10 +412,6 @@ export async function listUserPredictions(
   return rows;
 }
 
-/**
- * Scores pending predictions for a completed prompt inside a transaction
- * and updates profiles.points strictly from persisted outcomes.
- */
 export async function settlePredictions(params: {
   matchId: string;
   promptKey: string;

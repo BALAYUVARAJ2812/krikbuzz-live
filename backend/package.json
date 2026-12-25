@@ -8,7 +8,9 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:load": "tsx src/scripts/loadTestWs.ts",
+    "test:load:self": "tsx src/scripts/loadTestWs.ts --self-test"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0",

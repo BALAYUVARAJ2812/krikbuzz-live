@@ -5,6 +5,7 @@ import {
   createPrediction,
   ensureDemoMatch,
   getMatchBySlug,
+  listBallsAfterSequence,
   listBallsForMatch,
   listChatMessages,
   listMatches,
@@ -72,10 +73,22 @@ router.get('/:slug', async (req, res, next) => {
 
 router.get('/:slug/balls', async (req, res, next) => {
   try {
-    const match = await resolveMatchOr404(req.params.slug);
+    const match = await resolveMatchOr404(String(req.params.slug));
     const limit = Number(req.query.limit ?? 120);
-    const balls = await listBallsForMatch(match.id, Number.isFinite(limit) ? limit : 120);
-    res.status(200).json({ matchSlug: match.slug, balls });
+    const hasAfterSeq = req.query.afterSeq !== undefined;
+    const afterSeq = Number(req.query.afterSeq);
+
+    const balls =
+      hasAfterSeq && Number.isFinite(afterSeq) && afterSeq >= 0
+        ? await listBallsAfterSequence(match.id, afterSeq, Number.isFinite(limit) ? limit : 200)
+        : await listBallsForMatch(match.id, Number.isFinite(limit) ? limit : 120);
+
+    res.status(200).json({
+      matchId: match.slug,
+      latestSequence: match.last_sequence,
+      scoreboard: match.state_json,
+      balls,
+    });
   } catch (error) {
     next(error);
   }

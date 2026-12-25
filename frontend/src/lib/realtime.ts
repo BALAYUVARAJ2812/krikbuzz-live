@@ -6,13 +6,17 @@ export interface WsServerEvent<T = unknown> {
     | 'connected'
     | 'auth:ok'
     | 'auth:error'
-    | 'match:ball'
-    | 'match:reset'
+    | 'match:update'
+    | 'ball:new'
+    | 'score:update'
+    | 'match:status'
+    | 'replay:complete'
     | 'chat:message'
     | 'chat:deleted'
     | 'prediction:scored'
     | 'simulator:status';
-  matchSlug?: string;
+  matchId?: string;
+  seq?: number;
   timestamp: string;
   data: T;
 }
@@ -60,10 +64,25 @@ export function mergeUniqueById<T extends { id: string }>(existing: T[], incomin
 }
 
 /**
+ * Deduplicates and orders deliveries strictly by monotonic `sequence_number`.
+ */
+export function mergeDeliveriesBySequence<T extends { sequence_number: number }>(
+  existing: T[],
+  incoming: T[],
+): T[] {
+  const bySeq = new Map<number, T>();
+  for (const item of existing) bySeq.set(item.sequence_number, item);
+  for (const item of incoming) bySeq.set(item.sequence_number, item);
+  return Array.from(bySeq.values()).sort((a, b) => a.sequence_number - b.sequence_number);
+}
+
+/**
  * Opens a reconnecting WebSocket subscription for a match room (`demo` or any slug).
+ * Automatically tracks `lastSeq` and requests missed-delivery replay after any disconnect.
  */
 export function connectMatchSocket(params: {
   matchSlug: string;
+  initialLastSeq?: number;
   onEvent: (event: WsServerEvent) => void;
   onStatusChange?: (status: 'connecting' | 'open' | 'closed') => void;
 }): () => void {
@@ -71,6 +90,9 @@ export function connectMatchSocket(params: {
   let closedByCaller = false;
   let retryTimer: number | null = null;
   let retryDelayMs = 1500;
+  let lastSeq = params.initialLastSeq ?? 0;
+  let hasConnectedOnce = false;
+  const seenSequences = new Set<number>();
 
   const open = async () => {
     if (closedByCaller) return;
@@ -80,6 +102,9 @@ export function connectMatchSocket(params: {
     const token = await getAccessToken();
     const wsUrl = new URL(`${protocol}//${window.location.host}/ws`);
     wsUrl.searchParams.set('match', params.matchSlug);
+    if (hasConnectedOnce || lastSeq > 0) {
+      wsUrl.searchParams.set('lastSeq', String(lastSeq));
+    }
     if (token) {
       wsUrl.searchParams.set('token', token);
     }
@@ -87,6 +112,7 @@ export function connectMatchSocket(params: {
     socket = new WebSocket(wsUrl.toString());
 
     socket.onopen = () => {
+      hasConnectedOnce = true;
       retryDelayMs = 1500;
       params.onStatusChange?.('open');
     };
@@ -94,6 +120,26 @@ export function connectMatchSocket(params: {
     socket.onmessage = (event) => {
       try {
         const parsed = JSON.parse(String(event.data)) as WsServerEvent;
+
+        // Prevent duplicate delivery processing on replay/reconnect
+        if (parsed.type === 'ball:new' && typeof parsed.seq === 'number') {
+          if (seenSequences.has(parsed.seq)) {
+            return;
+          }
+          seenSequences.add(parsed.seq);
+          if (parsed.seq > lastSeq) {
+            lastSeq = parsed.seq;
+          }
+        } else if (parsed.type === 'score:update' && typeof parsed.seq === 'number') {
+          if (parsed.seq > lastSeq) {
+            lastSeq = parsed.seq;
+          }
+        } else if (parsed.type === 'match:status' && parsed.seq === 0) {
+          // Match reset clears sequence tracking
+          seenSequences.clear();
+          lastSeq = 0;
+        }
+
         params.onEvent(parsed);
       } catch {
         // Ignore malformed payloads

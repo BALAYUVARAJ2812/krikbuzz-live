@@ -3,34 +3,61 @@ import { URL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { env } from '../config/env';
 import { verifySupabaseJwt } from '../db/supabase';
+import type { ComputedScoreboard } from './cricketScoring';
 
 export interface WsClientMeta {
   authenticated: boolean;
   userId?: string;
   matchSlug: string;
+  lastSeq: number;
+  subscribedAt: string;
 }
 
 export type WsEventType =
   | 'connected'
   | 'auth:ok'
   | 'auth:error'
-  | 'match:ball'
-  | 'match:reset'
+  | 'match:update'
+  | 'ball:new'
+  | 'score:update'
+  | 'match:status'
+  | 'replay:complete'
   | 'chat:message'
   | 'chat:deleted'
   | 'prediction:scored'
   | 'simulator:status';
 
-interface WsEnvelope<T = unknown> {
+export interface WsEnvelope<T = unknown> {
   type: WsEventType;
-  matchSlug?: string;
+  matchId?: string;
+  seq?: number;
   timestamp: string;
   data: T;
 }
 
+export interface ReplayProviderResult {
+  missedDeliveries: Array<{ sequenceNumber: number; payload: unknown }>;
+  latestScoreboard: ComputedScoreboard | null;
+  latestSequence: number;
+  status?: string;
+}
+
+export type ReplayProvider = (
+  matchSlug: string,
+  afterSeq: number,
+) => Promise<ReplayProviderResult | null>;
+
 class WsHub {
   private wss: WebSocketServer | null = null;
   private clients = new Map<WebSocket, WsClientMeta>();
+  private replayProvider: ReplayProvider | null = null;
+
+  /**
+   * Registers the repository-backed replay provider used whenever a client reconnects with `lastSeq`.
+   */
+  public setReplayProvider(provider: ReplayProvider): void {
+    this.replayProvider = provider;
+  }
 
   public attach(server: HttpServer): void {
     if (this.wss) return;
@@ -51,13 +78,16 @@ class WsHub {
     const parsed = new URL(rawUrl, 'http://localhost');
     const matchSlug = (parsed.searchParams.get('match') || 'demo').trim();
     const token = parsed.searchParams.get('token')?.trim();
+    const lastSeqRaw = Number(parsed.searchParams.get('lastSeq'));
+    const hasLastSeq = parsed.searchParams.has('lastSeq') && Number.isFinite(lastSeqRaw) && lastSeqRaw >= 0;
 
     const meta: WsClientMeta = {
       authenticated: false,
       matchSlug,
+      lastSeq: hasLastSeq ? Math.floor(lastSeqRaw) : 0,
+      subscribedAt: new Date().toISOString(),
     };
 
-    // If a client supplies a JWT on connect, verify it server-side immediately.
     if (token) {
       const user = await verifySupabaseJwt(token);
       if (!user) {
@@ -77,14 +107,19 @@ class WsHub {
 
     this.send(socket, {
       type: 'connected',
-      matchSlug,
+      matchId: matchSlug,
       timestamp: new Date().toISOString(),
       data: {
         authenticated: meta.authenticated,
         userId: meta.userId ?? null,
-        matchSlug,
+        matchId: matchSlug,
+        lastSeq: meta.lastSeq,
       },
     });
+
+    if (hasLastSeq) {
+      await this.runReplay(socket, matchSlug, meta.lastSeq);
+    }
 
     socket.on('message', (raw) => {
       void this.handleClientMessage(socket, raw.toString());
@@ -99,6 +134,69 @@ class WsHub {
     });
   }
 
+  private async runReplay(socket: WebSocket, matchSlug: string, afterSeq: number): Promise<void> {
+    if (!this.replayProvider || socket.readyState !== WebSocket.OPEN) return;
+
+    try {
+      const result = await this.replayProvider(matchSlug, afterSeq);
+      if (!result || socket.readyState !== WebSocket.OPEN) return;
+
+      const meta = this.clients.get(socket);
+      let replayedCount = 0;
+
+      for (const item of result.missedDeliveries) {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        this.send(socket, {
+          type: 'ball:new',
+          matchId: matchSlug,
+          seq: item.sequenceNumber,
+          timestamp: new Date().toISOString(),
+          data: {
+            ball: item.payload,
+            replayed: true,
+          },
+        });
+        if (meta && item.sequenceNumber > meta.lastSeq) {
+          meta.lastSeq = item.sequenceNumber;
+        }
+        replayedCount += 1;
+      }
+
+      if (result.latestScoreboard) {
+        this.send(socket, {
+          type: 'score:update',
+          matchId: matchSlug,
+          seq: result.latestSequence,
+          timestamp: new Date().toISOString(),
+          data: {
+            scoreboard: result.latestScoreboard,
+            status: result.status ?? result.latestScoreboard.status,
+            replayed: true,
+          },
+        });
+      }
+
+      if (meta && result.latestSequence > meta.lastSeq) {
+        meta.lastSeq = result.latestSequence;
+      }
+
+      this.send(socket, {
+        type: 'replay:complete',
+        matchId: matchSlug,
+        seq: result.latestSequence,
+        timestamp: new Date().toISOString(),
+        data: {
+          afterSeq,
+          replayedCount,
+          latestSeq: result.latestSequence,
+        },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Replay failed.';
+      console.error(`[ws-hub] Replay error for '${matchSlug}' afterSeq=${afterSeq}: ${message}`);
+    }
+  }
+
   private async handleClientMessage(socket: WebSocket, payloadText: string): Promise<void> {
     const meta = this.clients.get(socket);
     if (!meta) return;
@@ -107,11 +205,26 @@ class WsHub {
       const parsed = JSON.parse(payloadText) as {
         type?: string;
         token?: string;
+        matchId?: string;
         matchSlug?: string;
+        lastSeq?: number;
       };
 
-      if (parsed.type === 'subscribe' && typeof parsed.matchSlug === 'string') {
-        meta.matchSlug = parsed.matchSlug.trim() || 'demo';
+      if (parsed.type === 'subscribe') {
+        const requestedMatch = (parsed.matchId || parsed.matchSlug || meta.matchSlug).trim() || 'demo';
+        const hasLastSeq =
+          typeof parsed.lastSeq === 'number' && Number.isFinite(parsed.lastSeq) && parsed.lastSeq >= 0;
+
+        // Deduplicate: ignore redundant identical subscribe frame without replay request
+        if (meta.matchSlug === requestedMatch && !hasLastSeq) {
+          return;
+        }
+
+        meta.matchSlug = requestedMatch;
+        if (hasLastSeq) {
+          meta.lastSeq = Math.floor(parsed.lastSeq!);
+          await this.runReplay(socket, requestedMatch, meta.lastSeq);
+        }
         return;
       }
 
@@ -140,10 +253,15 @@ class WsHub {
     }
   }
 
-  public broadcastToMatch<T>(matchSlug: string, type: WsEventType, data: T): void {
+  /**
+   * Broadcasts an event to every client subscribed to `matchSlug`.
+   * Automatically advances tracked `lastSeq` when `seq` is included.
+   */
+  public broadcastToMatch<T>(matchSlug: string, type: WsEventType, data: T, seq?: number): void {
     const envelope: WsEnvelope<T> = {
       type,
-      matchSlug,
+      matchId: matchSlug,
+      ...(seq !== undefined ? { seq } : {}),
       timestamp: new Date().toISOString(),
       data,
     };
@@ -152,6 +270,9 @@ class WsHub {
     for (const [socket, meta] of this.clients.entries()) {
       if (socket.readyState === WebSocket.OPEN && meta.matchSlug === matchSlug) {
         socket.send(serialized);
+        if (seq !== undefined && seq > meta.lastSeq) {
+          meta.lastSeq = seq;
+        }
       }
     }
   }

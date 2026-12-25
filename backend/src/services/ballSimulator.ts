@@ -1,85 +1,144 @@
 import { env } from '../config/env';
 import {
+  commitDeliveryTransaction,
   ensureDemoMatch,
-  formatOvers,
-  persistBallAndUpdateMatch,
   resetDemoMatch,
-  type DemoMatchState,
   type PersistedBall,
   type PersistedMatch,
 } from '../db/repository';
+import type { ComputedScoreboard, ExtraType } from './cricketScoring';
 import { wsHub } from './wsHub';
 
 const DEMO_MATCH_SLUG = 'demo';
-const BATTERS = ['R. Verma', 'H. Nair', 'Y. Jaiswal', 'S. Iyer', 'K. Rahul'];
-const BOWLERS = ['M. Starc', 'P. Cummins', 'J. Hazlewood', 'A. Zampa'];
+const MAX_BALLS_PER_INNINGS = 120; // T20 format
+const BATTERS_BY_TEAM: Record<string, string[]> = {
+  IND: ['Y. Jaiswal', 'A. Sharma', 'R. Verma', 'S. Yadav', 'S. Iyer', 'H. Nair', 'R. Pant', 'A. Patel', 'K. Yadav', 'J. Bumrah', 'A. Singh'],
+  AUS: ['T. Head', 'M. Marsh', 'J. Inglis', 'G. Maxwell', 'T. David', 'M. Stoinis', 'P. Cummins', 'M. Starc', 'A. Zampa', 'J. Hazlewood', 'N. Ellis'],
+};
+const BOWLERS_BY_TEAM: Record<string, string[]> = {
+  AUS: ['M. Starc', 'J. Hazlewood', 'P. Cummins', 'A. Zampa', 'G. Maxwell'],
+  IND: ['J. Bumrah', 'A. Singh', 'K. Yadav', 'A. Patel', 'H. Pandya'],
+};
 
 interface GeneratedDelivery {
   runsBatter: number;
   runsExtras: number;
-  extraType: PersistedBall['extra_type'];
+  extraType: ExtraType;
   isWicket: boolean;
   wicketType: string | null;
-  label: string;
   commentary: string;
 }
 
-function generateDelivery(overNumber: number, ballNumber: number, batter: string, bowler: string): GeneratedDelivery {
+function generateDelivery(
+  overNumber: number,
+  ballNumber: number,
+  batter: string,
+  bowler: string,
+): GeneratedDelivery {
   const roll = Math.random();
+  const ref = `${overNumber}.${ballNumber}`;
 
-  if (roll < 0.06) {
+  if (roll < 0.05) {
+    return {
+      runsBatter: 0,
+      runsExtras: 1,
+      extraType: 'wide',
+      isWicket: false,
+      wicketType: null,
+      commentary: `${ref} Wide! ${bowler} drifts outside off tramline to ${batter}.`,
+    };
+  }
+  if (roll < 0.08) {
+    const offBat = Math.random() < 0.4 ? 1 : 0;
+    return {
+      runsBatter: offBat,
+      runsExtras: 1,
+      extraType: 'no_ball',
+      isWicket: false,
+      wicketType: null,
+      commentary: `${ref} No-ball! ${bowler} oversteps — free hit coming up!`,
+    };
+  }
+  if (roll < 0.11) {
+    return {
+      runsBatter: 0,
+      runsExtras: 1,
+      extraType: 'bye',
+      isWicket: false,
+      wicketType: null,
+      commentary: `${ref} 1 bye! Beats bat and keeper, stolen single.`,
+    };
+  }
+  if (roll < 0.14) {
+    const lb = Math.random() < 0.35 ? 2 : 1;
+    return {
+      runsBatter: 0,
+      runsExtras: lb,
+      extraType: 'leg_bye',
+      isWicket: false,
+      wicketType: null,
+      commentary: `${ref} ${lb} leg bye${lb > 1 ? 's' : ''} off ${batter}'s pad into the gap.`,
+    };
+  }
+  if (roll < 0.19) {
+    const dismissal = Math.random() < 0.2 ? 'run_out' : Math.random() < 0.5 ? 'bowled' : 'caught';
     return {
       runsBatter: 0,
       runsExtras: 0,
       extraType: null,
       isWicket: true,
-      wicketType: 'caught',
-      label: 'W',
-      commentary: `${overNumber}.${ballNumber} WICKET! ${batter} holes out to deep mid-wicket off ${bowler}.`,
+      wicketType: dismissal,
+      commentary: `${ref} WICKET (${dismissal})! ${batter} departs off ${bowler}!`,
     };
   }
-  if (roll < 0.16) {
+  if (roll < 0.28) {
     return {
       runsBatter: 6,
       runsExtras: 0,
       extraType: null,
       isWicket: false,
       wicketType: null,
-      label: '6',
-      commentary: `${overNumber}.${ballNumber} SIX! ${batter} launches ${bowler} high over long-on.`,
+      commentary: `${ref} SIX! ${batter} launches ${bowler} clean over long-on.`,
     };
   }
-  if (roll < 0.32) {
+  if (roll < 0.42) {
     return {
       runsBatter: 4,
       runsExtras: 0,
       extraType: null,
       isWicket: false,
       wicketType: null,
-      label: '4',
-      commentary: `${overNumber}.${ballNumber} FOUR! Crisp timing through the covers by ${batter}.`,
+      commentary: `${ref} FOUR! Crisp drive through the covers by ${batter}.`,
     };
   }
-  if (roll < 0.45) {
+  if (roll < 0.46) {
+    return {
+      runsBatter: 3,
+      runsExtras: 0,
+      extraType: null,
+      isWicket: false,
+      wicketType: null,
+      commentary: `${ref} Three runs! Superb chase and relay in the deep.`,
+    };
+  }
+  if (roll < 0.58) {
     return {
       runsBatter: 2,
       runsExtras: 0,
       extraType: null,
       isWicket: false,
       wicketType: null,
-      label: '2',
-      commentary: `${overNumber}.${ballNumber} Two runs taken into the outfield off ${bowler}.`,
+      commentary: `${ref} Two runs taken comfortably into the outfield.`,
     };
   }
-  if (roll < 0.72) {
+  if (roll < 0.80) {
     return {
       runsBatter: 1,
       runsExtras: 0,
       extraType: null,
       isWicket: false,
       wicketType: null,
-      label: '1',
-      commentary: `${overNumber}.${ballNumber} Single rotated smartly by ${batter}.`,
+      commentary: `${ref} Single rotated cleanly by ${batter}.`,
     };
   }
   return {
@@ -88,16 +147,16 @@ function generateDelivery(overNumber: number, ballNumber: number, batter: string
     extraType: null,
     isWicket: false,
     wicketType: null,
-    label: '0',
-    commentary: `${overNumber}.${ballNumber} Dot ball — tight line from ${bowler}.`,
+    commentary: `${ref} Dot ball — disciplined line from ${bowler}.`,
   };
 }
 
 export interface SimulatorStatus {
-  matchSlug: string;
+  matchId: string;
   running: boolean;
   intervalMs: number;
   lastTickAt: string | null;
+  lastSequence: number;
   lastError: string | null;
   connectedClients: number;
 }
@@ -107,14 +166,16 @@ class BallSimulator {
   private running = false;
   private ticking = false;
   private lastTickAt: string | null = null;
+  private lastSequence = 0;
   private lastError: string | null = null;
 
   public getStatus(): SimulatorStatus {
     return {
-      matchSlug: DEMO_MATCH_SLUG,
+      matchId: DEMO_MATCH_SLUG,
       running: this.running,
       intervalMs: env.SIMULATOR_INTERVAL_MS,
       lastTickAt: this.lastTickAt,
+      lastSequence: this.lastSequence,
       lastError: this.lastError,
       connectedClients: wsHub.getConnectedCount(),
     };
@@ -130,7 +191,9 @@ class BallSimulator {
     }, env.SIMULATOR_INTERVAL_MS);
 
     wsHub.broadcastAll('simulator:status', this.getStatus());
-    console.log(`[simulator] Started demo match '${DEMO_MATCH_SLUG}' (${env.SIMULATOR_INTERVAL_MS}ms interval)`);
+    console.log(
+      `[simulator] Started demo match '${DEMO_MATCH_SLUG}' (${env.SIMULATOR_INTERVAL_MS}ms interval)`,
+    );
     return this.getStatus();
   }
 
@@ -148,73 +211,86 @@ class BallSimulator {
   public async reset(): Promise<PersistedMatch> {
     const match = await ensureDemoMatch();
     const resetMatch = await resetDemoMatch(match.id);
+    this.lastSequence = 0;
     this.lastError = null;
-    wsHub.broadcastToMatch(DEMO_MATCH_SLUG, 'match:reset', { match: resetMatch });
+
+    wsHub.broadcastToMatch(
+      DEMO_MATCH_SLUG,
+      'match:status',
+      { status: 'live', reason: 'reset', scoreboard: resetMatch.state_json },
+      0,
+    );
+    wsHub.broadcastToMatch(
+      DEMO_MATCH_SLUG,
+      'score:update',
+      { scoreboard: resetMatch.state_json, status: 'live' },
+      0,
+    );
     return resetMatch;
   }
 
   /**
-   * Generates ONE ball, persists it atomically inside PostgreSQL FIRST,
-   * and broadcasts over WebSocket ONLY after persistence succeeds.
+   * Generates one realistic delivery, commits it atomically with a monotonic sequence number
+   * via PostgreSQL (`FOR UPDATE` row lock), computes scoreboard via centralized `cricketScoring`,
+   * and broadcasts standardized Phase 4 WS events ONLY after commit succeeds.
    */
-  public async tick(): Promise<{ ball: PersistedBall; match: PersistedMatch; duplicate: boolean } | null> {
+  public async tick(): Promise<{
+    ball: PersistedBall;
+    match: PersistedMatch;
+    scoreboard: ComputedScoreboard;
+  } | null> {
     if (this.ticking) return null;
     this.ticking = true;
 
     try {
       const match = await ensureDemoMatch();
       const state = match.state_json;
+      this.lastSequence = match.last_sequence;
 
-      if (match.status === 'completed' || state.legalBalls >= 120 || state.wickets >= 10) {
+      // Determine innings transition safely from committed DB state (restart-safe)
+      let innings = state?.innings || 1;
+      let battingTeam = state?.battingTeam || 'IND';
+      let bowlingTeam = state?.bowlingTeam || 'AUS';
+      let target: number | null = state?.target ?? null;
+      let legalBalls = state?.legalBalls ?? 0;
+      let wickets = state?.wickets ?? 0;
+
+      if (match.status === 'completed') {
         const restarted = await resetDemoMatch(match.id);
-        wsHub.broadcastToMatch(DEMO_MATCH_SLUG, 'match:reset', { match: restarted });
+        this.lastSequence = 0;
         this.lastTickAt = new Date().toISOString();
         this.lastError = null;
+        wsHub.broadcastToMatch(
+          DEMO_MATCH_SLUG,
+          'match:status',
+          { status: 'live', reason: 'new_match', scoreboard: restarted.state_json },
+          0,
+        );
         return null;
       }
 
-      const nextLegalBallIndex = state.legalBalls + 1;
-      const overNumber = Math.floor(state.legalBalls / 6);
-      const ballNumber = (state.legalBalls % 6) + 1;
+      if (match.status === 'innings_break' && innings === 1) {
+        innings = 2;
+        battingTeam = state?.bowlingTeam || 'AUS';
+        bowlingTeam = state?.battingTeam || 'IND';
+        target = (state?.totalRuns ?? 0) + 1;
+        legalBalls = 0;
+        wickets = 0;
+      }
 
-      const batter = BATTERS[state.wickets % BATTERS.length] ?? 'R. Verma';
-      const bowler = BOWLERS[overNumber % BOWLERS.length] ?? 'M. Starc';
+      const overNumber = Math.floor(legalBalls / 6);
+      const ballNumber = (legalBalls % 6) + 1;
+      const batters = BATTERS_BY_TEAM[battingTeam] ?? BATTERS_BY_TEAM.IND!;
+      const bowlers = BOWLERS_BY_TEAM[bowlingTeam] ?? BOWLERS_BY_TEAM.AUS!;
+
+      const batter = batters[Math.min(wickets, batters.length - 1)] ?? batters[0]!;
+      const bowler = bowlers[overNumber % bowlers.length] ?? bowlers[0]!;
+
       const delivery = generateDelivery(overNumber, ballNumber, batter, bowler);
 
-      const runs = state.runs + delivery.runsBatter + delivery.runsExtras;
-      const wickets = state.wickets + (delivery.isWicket ? 1 : 0);
-      const ballsRemaining = Math.max(0, 120 - nextLegalBallIndex);
-      const runsNeeded = Math.max(0, state.target - runs);
-      const runRate = Number(((runs / nextLegalBallIndex) * 6).toFixed(2));
-      const requiredRunRate =
-        ballsRemaining > 0 ? Number(((runsNeeded / ballsRemaining) * 6).toFixed(2)) : 0;
-
-      const isCompleted = runs >= state.target || wickets >= 10 || nextLegalBallIndex >= 120;
-      const nextStatus: PersistedMatch['status'] = isCompleted ? 'completed' : 'live';
-
-      const statusLine = isCompleted
-        ? runs >= state.target
-          ? `${state.battingTeam} won by ${10 - wickets} wickets`
-          : `${state.bowlingTeam} defended by ${runsNeeded} runs`
-        : `${state.battingTeam} need ${runsNeeded} runs from ${ballsRemaining} balls`;
-
-      const nextState: DemoMatchState = {
-        ...state,
-        runs,
-        wickets,
-        legalBalls: nextLegalBallIndex,
-        overs: formatOvers(nextLegalBallIndex),
-        runRate,
-        requiredRunRate,
-        runsNeeded,
-        ballsRemaining,
-        lastBallLabel: delivery.label,
-        statusLine,
-      };
-
-      // Persistence gate: NEVER broadcast before PostgreSQL commit succeeds.
-      const saved = await persistBallAndUpdateMatch(match.id, {
-        innings: state.innings,
+      // Persistence gate: commit atomically FIRST, broadcast ONLY after DB commit succeeds.
+      const committed = await commitDeliveryTransaction(match.id, {
+        innings,
         overNumber,
         ballNumber,
         batterName: batter,
@@ -225,21 +301,47 @@ class BallSimulator {
         isWicket: delivery.isWicket,
         wicketType: delivery.wicketType,
         commentary: delivery.commentary,
-        nextState,
-        nextStatus,
+        battingTeam,
+        bowlingTeam,
+        target,
+        maxBalls: MAX_BALLS_PER_INNINGS,
       });
 
+      this.lastSequence = committed.ball.sequence_number;
       this.lastTickAt = new Date().toISOString();
       this.lastError = null;
 
-      if (!saved.duplicate) {
-        wsHub.broadcastToMatch(DEMO_MATCH_SLUG, 'match:ball', {
-          ball: saved.ball,
-          match: saved.match,
-        });
+      const seq = committed.ball.sequence_number;
+
+      wsHub.broadcastToMatch(
+        DEMO_MATCH_SLUG,
+        'ball:new',
+        { ball: committed.ball, replayed: false },
+        seq,
+      );
+      wsHub.broadcastToMatch(
+        DEMO_MATCH_SLUG,
+        'score:update',
+        { scoreboard: committed.scoreboard, status: committed.match.status },
+        seq,
+      );
+      wsHub.broadcastToMatch(
+        DEMO_MATCH_SLUG,
+        'match:update',
+        { match: committed.match, ball: committed.ball, scoreboard: committed.scoreboard },
+        seq,
+      );
+
+      if (committed.match.status !== match.status) {
+        wsHub.broadcastToMatch(
+          DEMO_MATCH_SLUG,
+          'match:status',
+          { status: committed.match.status, scoreboard: committed.scoreboard },
+          seq,
+        );
       }
 
-      return saved;
+      return committed;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Simulator persistence failed.';
       this.lastError = message;

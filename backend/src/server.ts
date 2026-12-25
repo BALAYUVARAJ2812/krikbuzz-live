@@ -1,11 +1,31 @@
 import { createApp } from './app';
 import { env } from './config/env';
 import { closeDatabasePool, isDatabaseConfigured } from './db/pool';
+import { ensureDemoMatch, getMatchBySlug, listBallsAfterSequence } from './db/repository';
 import { isSupabaseConfigured } from './db/supabase';
 import { ballSimulator } from './services/ballSimulator';
 import { wsHub } from './services/wsHub';
 
 const app = createApp();
+
+wsHub.setReplayProvider(async (matchSlug, afterSeq) => {
+  if (!isDatabaseConfigured()) return null;
+
+  const match = matchSlug === 'demo' ? await ensureDemoMatch() : await getMatchBySlug(matchSlug);
+  if (!match) return null;
+
+  const missed = await listBallsAfterSequence(match.id, afterSeq, 300);
+
+  return {
+    missedDeliveries: missed.map((ball) => ({
+      sequenceNumber: ball.sequence_number,
+      payload: ball,
+    })),
+    latestScoreboard: match.state_json,
+    latestSequence: match.last_sequence,
+    status: match.status,
+  };
+});
 
 const server = app.listen(env.PORT, () => {
   console.log(
