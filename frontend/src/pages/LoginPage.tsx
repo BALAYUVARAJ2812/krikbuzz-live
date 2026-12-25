@@ -1,40 +1,39 @@
 import { AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { AuthFormLayout } from '../components/auth/AuthFormLayout';
 import { Button } from '../components/ui/Button';
+import { useAuth } from '../context/AuthContext';
 
 export function LoginPage() {
+  const { signIn, user, loading } = useAuth();
+  const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  if (!loading && user) {
+    return <Navigate to="/profile" replace />;
+  }
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setError(null);
-
-    if (!email.includes('@')) {
-      setError('Please enter a valid email address.');
-      return;
-    }
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
-      return;
-    }
-
     setSubmitting(true);
-    await new Promise((resolve) => setTimeout(resolve, 450));
+
+    const result = await signIn({ email, password });
     setSubmitting(false);
 
-    setError(
-      'Authentication backend endpoint is not implemented yet. No session was created (Phase 2 UI preview).',
-    );
-    toast.info('Backend auth not connected yet', {
-      description: 'Phase 1 intentionally deferred /api/v1/auth routes.',
-    });
+    if (!result.ok) {
+      setError(result.error ?? 'Unable to sign in.');
+      return;
+    }
+
+    toast.success('Signed in to Krikbuzz Live');
+    navigate('/profile', { replace: true });
   };
 
   return (
@@ -102,7 +101,7 @@ export function LoginPage() {
         </div>
 
         <Button type="submit" size="lg" className="w-full" disabled={submitting}>
-          {submitting ? 'Checking...' : 'Sign in'}
+          {submitting ? 'Signing in...' : 'Sign in'}
         </Button>
 
         <p className="text-center text-[11px] text-[#667085]">

@@ -1,8 +1,15 @@
-export type DatabaseConnectionStatus = 'not_configured' | 'connected' | 'unreachable';
+export type ConnectionStatus = 'not_configured' | 'connected' | 'unreachable';
 
 export interface DatabaseHealth {
   engine: 'postgresql';
-  status: DatabaseConnectionStatus;
+  status: ConnectionStatus;
+  latencyMs?: number;
+  message: string;
+}
+
+export interface SupabaseHealth {
+  status: ConnectionStatus;
+  serviceRoleConfigured: boolean;
   latencyMs?: number;
   message: string;
 }
@@ -15,6 +22,7 @@ export interface HealthPayload {
   timestamp: string;
   uptimeSeconds: number;
   database: DatabaseHealth;
+  supabase: SupabaseHealth;
 }
 
 export interface ApiErrorResponse {

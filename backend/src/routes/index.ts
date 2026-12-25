@@ -1,16 +1,16 @@
 import { Router } from 'express';
+import adminRouter from './admin';
+import authRouter from './auth';
 import healthRouter from './health';
+import leaderboardRouter from './leaderboard';
+import matchesRouter from './matches';
 
 const apiRouter = Router();
 
 apiRouter.use('/health', healthRouter);
-
-// Future Phase 2+ routes mount here:
-// apiRouter.use('/matches', matchesRouter);
-// apiRouter.use('/predictions', predictionsRouter);
-// apiRouter.use('/leaderboard', leaderboardRouter);
-// apiRouter.use('/chat', chatRouter);
-// apiRouter.use('/ai', aiRouter);
-// apiRouter.use('/auth', authRouter);
+apiRouter.use('/auth', authRouter);
+apiRouter.use('/matches', matchesRouter);
+apiRouter.use('/leaderboard', leaderboardRouter);
+apiRouter.use('/admin', adminRouter);
 
 export default apiRouter;

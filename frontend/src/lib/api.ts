@@ -7,6 +7,13 @@ export interface DatabaseHealth {
   message: string;
 }
 
+export interface SupabaseHealth {
+  status: 'not_configured' | 'connected' | 'unreachable';
+  serviceRoleConfigured: boolean;
+  latencyMs?: number;
+  message: string;
+}
+
 export interface HealthResponse {
   service: string;
   version: string;
@@ -15,6 +22,7 @@ export interface HealthResponse {
   timestamp: string;
   uptimeSeconds: number;
   database: DatabaseHealth;
+  supabase: SupabaseHealth;
 }
 
 export function buildApiUrl(path: string): string {

@@ -1,0 +1,123 @@
+import { buildApiUrl } from './api';
+import { getSupabaseClient } from './supabase';
+
+export interface WsServerEvent<T = unknown> {
+  type:
+    | 'connected'
+    | 'auth:ok'
+    | 'auth:error'
+    | 'match:ball'
+    | 'match:reset'
+    | 'chat:message'
+    | 'chat:deleted'
+    | 'prediction:scored'
+    | 'simulator:status';
+  matchSlug?: string;
+  timestamp: string;
+  data: T;
+}
+
+/**
+ * Fetches the active Supabase Auth access token directly from Supabase's managed session.
+ * Never persists JWTs in custom localStorage keys.
+ */
+async function getAccessToken(): Promise<string | null> {
+  const supabase = getSupabaseClient();
+  if (!supabase) return null;
+  const { data } = await supabase.auth.getSession();
+  return data.session?.access_token ?? null;
+}
+
+export async function authorizedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const token = await getAccessToken();
+  const headers = new Headers(init.headers);
+  if (!headers.has('Content-Type') && init.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  return fetch(buildApiUrl(path), {
+    ...init,
+    headers,
+  });
+}
+
+/**
+ * Deduplicates persisted or streamed items by unique `id` while preserving order.
+ */
+export function mergeUniqueById<T extends { id: string }>(existing: T[], incoming: T[]): T[] {
+  const seen = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Opens a reconnecting WebSocket subscription for a match room (`demo` or any slug).
+ */
+export function connectMatchSocket(params: {
+  matchSlug: string;
+  onEvent: (event: WsServerEvent) => void;
+  onStatusChange?: (status: 'connecting' | 'open' | 'closed') => void;
+}): () => void {
+  let socket: WebSocket | null = null;
+  let closedByCaller = false;
+  let retryTimer: number | null = null;
+  let retryDelayMs = 1500;
+
+  const open = async () => {
+    if (closedByCaller) return;
+    params.onStatusChange?.('connecting');
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const token = await getAccessToken();
+    const wsUrl = new URL(`${protocol}//${window.location.host}/ws`);
+    wsUrl.searchParams.set('match', params.matchSlug);
+    if (token) {
+      wsUrl.searchParams.set('token', token);
+    }
+
+    socket = new WebSocket(wsUrl.toString());
+
+    socket.onopen = () => {
+      retryDelayMs = 1500;
+      params.onStatusChange?.('open');
+    };
+
+    socket.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(String(event.data)) as WsServerEvent;
+        params.onEvent(parsed);
+      } catch {
+        // Ignore malformed payloads
+      }
+    };
+
+    socket.onclose = () => {
+      params.onStatusChange?.('closed');
+      if (!closedByCaller) {
+        retryTimer = window.setTimeout(() => void open(), retryDelayMs);
+        retryDelayMs = Math.min(10_000, retryDelayMs * 1.5);
+      }
+    };
+
+    socket.onerror = () => {
+      socket?.close();
+    };
+  };
+
+  void open();
+
+  return () => {
+    closedByCaller = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    socket?.close();
+  };
+}

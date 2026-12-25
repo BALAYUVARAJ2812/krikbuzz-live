@@ -1,6 +1,7 @@
 import { Menu, Radio, Sparkles, TrendingUp, Trophy, User, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
+import { useAuth } from '../../context/AuthContext';
 import { Badge } from '../ui/Badge';
 
 const NAV_LINKS = [
@@ -50,6 +51,7 @@ export function BrandLogo() {
 }
 
 export function TopNav() {
+  const { user, profile } = useAuth();
   const [scrolled, setScrolled] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { pathname } = useLocation();
@@ -118,11 +120,11 @@ export function TopNav() {
           </Badge>
 
           <Link
-            to="/login"
+            to={user ? '/profile' : '/login'}
             className="hidden items-center gap-1.5 rounded-xl border border-white/10 bg-[#101622] px-3.5 py-2 text-xs font-semibold text-[#F5F7FA] transition-colors hover:border-white/20 hover:bg-[#151D2B] sm:inline-flex"
           >
             <User className="h-3.5 w-3.5 text-[#C7F464]" />
-            <span>Sign in</span>
+            <span>{user ? profile?.username ?? 'Profile' : 'Sign in'}</span>
           </Link>
 
           <button
@@ -172,18 +174,29 @@ export function TopNav() {
           </div>
 
           <div className="mt-4 flex items-center gap-2 border-t border-white/[0.08] pt-4">
-            <Link
-              to="/login"
-              className="flex-1 rounded-xl bg-[#C7F464] px-4 py-2.5 text-center text-sm font-semibold text-[#080B12]"
-            >
-              Sign in
-            </Link>
-            <Link
-              to="/register"
-              className="flex-1 rounded-xl border border-white/12 bg-[#151D2B] px-4 py-2.5 text-center text-sm font-medium text-[#F5F7FA]"
-            >
-              Create account
-            </Link>
+            {user ? (
+              <Link
+                to="/profile"
+                className="flex-1 rounded-xl bg-[#C7F464] px-4 py-2.5 text-center text-sm font-semibold text-[#080B12]"
+              >
+                {profile?.username ? `@${profile.username}` : 'Profile'}
+              </Link>
+            ) : (
+              <>
+                <Link
+                  to="/login"
+                  className="flex-1 rounded-xl bg-[#C7F464] px-4 py-2.5 text-center text-sm font-semibold text-[#080B12]"
+                >
+                  Sign in
+                </Link>
+                <Link
+                  to="/register"
+                  className="flex-1 rounded-xl border border-white/12 bg-[#151D2B] px-4 py-2.5 text-center text-sm font-medium text-[#F5F7FA]"
+                >
+                  Create account
+                </Link>
+              </>
+            )}
           </div>
         </div>
       ) : null}
