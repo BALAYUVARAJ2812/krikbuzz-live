@@ -44,6 +44,9 @@ const envSchema = z.object({
   AI_API_KEY: z.string().optional().default(''),
   AI_MODERATION_MODEL: z.string().optional().default(''),
   AI_MODERATION_TIMEOUT_MS: z.coerce.number().int().min(500).max(20000).default(8000),
+  VAPID_PUBLIC_KEY: z.string().optional().default(''),
+  VAPID_PRIVATE_KEY: z.string().optional().default(''),
+  VAPID_SUBJECT: z.string().default('mailto:admin@krikbuzz.live'),
 });
 
 const parsed = envSchema.safeParse(process.env);

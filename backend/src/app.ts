@@ -6,6 +6,7 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware/requestLogger';
 import aiRouter from './routes/ai';
 import chatRouter from './routes/chat';
+import pushRouter from './routes/push';
 import apiRouter from './routes';
 
 export function createApp() {
@@ -32,6 +33,7 @@ export function createApp() {
 
   app.use('/api/ai', aiRouter);
   app.use('/api/chat', chatRouter);
+  app.use('/api/push', pushRouter);
   app.use('/api/v1', apiRouter);
 
   app.use(notFoundHandler);

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import type { MatchDetail } from '../../types/cricket';
 import { Badge } from '../ui/Badge';
+import { WicketAlertsToggle } from './WicketAlertsToggle';
 
 interface MatchHeaderProps {
   match: MatchDetail;
@@ -56,14 +57,17 @@ export function MatchHeader({ match }: MatchHeaderProps) {
         </p>
       </div>
 
-      <button
-        type="button"
-        onClick={() => void handleShare()}
-        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 self-start rounded-xl border border-white/10 bg-[#101622] px-3.5 text-xs font-medium text-[#F5F7FA] transition-colors hover:border-white/20 hover:bg-[#151D2B] sm:self-center"
-      >
-        <Share2 className="h-3.5 w-3.5 text-[#C7F464]" />
-        Share Match
-      </button>
+      <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+        <WicketAlertsToggle matchSlug={match.isFeatured ? 'demo' : match.slug} />
+        <button
+          type="button"
+          onClick={() => void handleShare()}
+          className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-[#101622] px-3.5 text-xs font-medium text-[#F5F7FA] transition-colors hover:border-white/20 hover:bg-[#151D2B]"
+        >
+          <Share2 className="h-3.5 w-3.5 text-[#C7F464]" />
+          Share Match
+        </button>
+      </div>
     </div>
   );
 }

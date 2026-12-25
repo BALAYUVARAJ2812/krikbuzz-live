@@ -1,5 +1,6 @@
-import { Radio, Send, Sparkles } from 'lucide-react';
+import { Mic, MicOff, Radio, Send, Sparkles, Square, Volume2 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { toast } from 'sonner';
 import { authorizedFetch } from '../../lib/realtime';
 import type { AssistantMessage, MatchDetail } from '../../types/cricket';
 import { Badge } from '../ui/Badge';
@@ -8,6 +9,27 @@ interface AskMatchPanelProps {
   match: MatchDetail;
   compact?: boolean;
 }
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+interface SpeechRecognitionResultLike {
+  0: SpeechRecognitionAlternativeLike;
+}
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+interface SpeechRecognitionInstance {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
 const GROUNDED_SUGGESTIONS = [
   'Who is currently batting?',
@@ -38,19 +60,111 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
     {
       id: 'welcome',
       role: 'assistant',
-      content: `Ask anything about **${match.homeTeam.code} vs ${match.awayTeam.code}**. Answers are grounded strictly in live PostgreSQL match data via Gemini.`,
+      content: `Ask anything about **${match.homeTeam.code} vs ${match.awayTeam.code}** via text or microphone. Answers are grounded strictly in live PostgreSQL match data via Gemini.`,
       timestamp: 'Ready',
       isDemoReply: false,
     },
   ]);
   const [input, setInput] = useState('');
   const [thinking, setThinking] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const endRef = useRef<HTMLDivElement>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+
+  const speechWindow = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  const SpeechCtor =
+    typeof window !== 'undefined'
+      ? speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition
+      : undefined;
+  const speechSupported = Boolean(SpeechCtor);
+  const ttsSupported = typeof window !== 'undefined' && 'speechSynthesis' in window;
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages.length, thinking]);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      if (ttsSupported) window.speechSynthesis.cancel();
+    };
+  }, [ttsSupported]);
+
+  const stopSpeaking = () => {
+    if (!ttsSupported) return;
+    window.speechSynthesis.cancel();
+    setSpeakingId(null);
+  };
+
+  const speakAnswer = (msgId: string, text: string) => {
+    if (!ttsSupported) {
+      toast.error('Text-to-speech is not supported in this browser.');
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text.replace(/\*\*/g, ''));
+    utterance.rate = 1.02;
+    utterance.onend = () => setSpeakingId(null);
+    utterance.onerror = () => setSpeakingId(null);
+    setSpeakingId(msgId);
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const toggleVoiceInput = () => {
+    if (!SpeechCtor) {
+      toast.error('Voice recognition is not supported in this browser.');
+      return;
+    }
+
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+
+    try {
+      const recognition = new SpeechCtor();
+      recognition.lang = 'en-US';
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+
+      recognition.onresult = (event) => {
+        const transcript = event.results?.[0]?.[0]?.transcript?.trim() ?? '';
+        if (transcript) {
+          // Place recognized text in input so user can review/edit before submitting
+          setInput(transcript);
+          toast.success('Voice captured — review or edit before sending.');
+        }
+      };
+
+      recognition.onerror = (event) => {
+        const code = event.error || 'unknown';
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          toast.error('Microphone permission denied.');
+        } else if (code !== 'aborted') {
+          toast.error(`Voice recognition error: ${code}`);
+        }
+        setListening(false);
+      };
+
+      recognition.onend = () => {
+        setListening(false);
+      };
+
+      recognitionRef.current = recognition;
+      setListening(true);
+      recognition.start();
+    } catch {
+      setListening(false);
+      toast.error('Unable to start microphone.');
+    }
+  };
 
   const askQuestion = async (rawQuestion: string) => {
     const question = rawQuestion.trim();
@@ -125,9 +239,7 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
             </h3>
             <p className="flex items-center gap-1.5 text-[11px] text-[#98A2B3]">
               <Radio className="h-3 w-3 text-[#39D98A]" />
-              <span className="truncate">
-                Grounded DB Context: {targetMatchId}
-              </span>
+              <span className="truncate">Grounded DB Context: {targetMatchId}</span>
             </p>
           </div>
         </div>
@@ -168,10 +280,31 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
               ) : null}
             </div>
 
-            <span className="mt-1 px-1 text-[10px] text-[#667085]">
-              {msg.role === 'assistant' ? 'Gemini Match Analyst · ' : 'You · '}
-              {msg.timestamp}
-            </span>
+            <div className="mt-1 flex items-center gap-2 px-1 text-[10px] text-[#667085]">
+              <span>
+                {msg.role === 'assistant' ? 'Gemini Match Analyst · ' : 'You · '}
+                {msg.timestamp}
+              </span>
+              {msg.role === 'assistant' && ttsSupported ? (
+                speakingId === msg.id ? (
+                  <button
+                    type="button"
+                    onClick={stopSpeaking}
+                    className="inline-flex items-center gap-1 font-semibold text-[#FF7A84] hover:underline"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" /> Stop
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => speakAnswer(msg.id, msg.content)}
+                    className="inline-flex items-center gap-1 font-semibold text-[#C7F464] hover:underline"
+                  >
+                    <Volume2 className="h-3 w-3" /> Listen
+                  </button>
+                )
+              ) : null}
+            </div>
           </div>
         ))}
 
@@ -199,7 +332,7 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
         <div ref={endRef} />
       </div>
 
-      {/* Suggested Chips + Input */}
+      {/* Suggested Chips + Input + Voice Mic */}
       <div className="border-t border-white/[0.08] bg-[#0B101A]/90 p-3">
         <div className="mb-2.5 flex items-center gap-1.5 overflow-x-auto pb-1 kb-scroll">
           {(compact ? GROUNDED_SUGGESTIONS.slice(0, 3) : GROUNDED_SUGGESTIONS).map((prompt) => (
@@ -216,14 +349,38 @@ export function AskMatchPanel({ match, compact = false }: AskMatchPanelProps) {
         </div>
 
         <form onSubmit={handleSubmit} className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleVoiceInput}
+            disabled={!speechSupported || thinking}
+            aria-label={listening ? 'Stop voice input' : 'Start voice input'}
+            title={
+              !speechSupported
+                ? 'Speech recognition unsupported in this browser'
+                : listening
+                  ? 'Listening... click to stop'
+                  : 'Speak your question'
+            }
+            className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-all disabled:opacity-40 ${
+              listening
+                ? 'border-[#FF5C68]/60 bg-[#FF5C68]/20 text-[#FF7A84] animate-pulse'
+                : 'border-white/10 bg-[#101622] text-[#CBD5E1] hover:border-[#C7F464]/40 hover:text-[#C7F464]'
+            }`}
+          >
+            {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+          </button>
+
           <input
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about batters, run rate, wickets..."
+            placeholder={
+              listening ? 'Listening... speak your cricket question' : 'Ask or speak a question...'
+            }
             aria-label="Ask the match assistant"
             className="h-10 flex-1 rounded-xl border border-white/10 bg-[#101622] px-3.5 text-sm text-[#F5F7FA] placeholder-[#667085] focus:border-[#C7F464]/50 focus:outline-none"
           />
+
           <button
             type="submit"
             disabled={!input.trim() || thinking}

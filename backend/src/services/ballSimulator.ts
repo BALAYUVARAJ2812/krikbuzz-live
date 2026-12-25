@@ -12,6 +12,7 @@ import {
   type PersistedMatch,
 } from '../db/repository';
 import { generateBallCommentary, generateInningsHighlights } from './aiCricket';
+import { sendWicketPushNotification } from './pushService';
 import type { ComputedScoreboard, ExtraType } from './cricketScoring';
 import { wsHub } from './wsHub';
 
@@ -371,6 +372,15 @@ class BallSimulator {
 
       // Non-blocking AI commentary & innings summary (never delays live scoreboard/WS)
       void this.processPostCommitAi(committed.match, committed.ball, committed.scoreboard);
+
+      // Non-blocking Web Push ONLY when a wicket falls
+      if (committed.ball.is_wicket) {
+        void sendWicketPushNotification({
+          match: committed.match,
+          ball: committed.ball,
+          scoreboard: committed.scoreboard,
+        }).catch(() => {});
+      }
 
       return committed;
     } catch (error) {

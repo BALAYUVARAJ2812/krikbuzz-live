@@ -1,5 +1,5 @@
-import { MessageSquare, Sparkles } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { MessageSquare, Sparkles, WifiOff } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { AskMatchPanel } from '../components/assistant/AskMatchPanel';
 import { FanChatPanel } from '../components/chat/FanChatPanel';
@@ -14,8 +14,10 @@ import { RecentOversStrip } from '../components/match/RecentOversStrip';
 import { Scoreboard } from '../components/match/Scoreboard';
 import { ScorecardTable } from '../components/match/ScorecardTable';
 import { PredictionsView } from '../components/predictions/PredictionsView';
+import { Badge } from '../components/ui/Badge';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Skeleton } from '../components/ui/Skeleton';
+import { loadPublicScorecardOffline, savePublicScorecardOffline } from '../lib/offlineScorecard';
 import { authorizedFetch, connectMatchSocket } from '../lib/realtime';
 import { matchService } from '../services/matchService';
 import type { CommentaryItem, MatchDetail } from '../types/cricket';
@@ -25,21 +27,64 @@ export function MatchCentrePage() {
   const [match, setMatch] = useState<MatchDetail | null>(null);
   const [liveCommentary, setLiveCommentary] = useState<CommentaryItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isOffline, setIsOffline] = useState(
+    typeof navigator !== 'undefined' ? !navigator.onLine : false,
+  );
+  const [cachedAt, setCachedAt] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<MatchTabId>('overview');
   const [railTab, setRailTab] = useState<'ai' | 'chat'>('ai');
 
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    void matchService.getMatchBySlug(slug).then((data) => {
-      if (!active) return;
-      setMatch(data);
+  const loadMatchData = useCallback(async () => {
+    const cacheKey = slug || 'featured';
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const cached = await loadPublicScorecardOffline(cacheKey);
+      if (cached) {
+        setMatch(cached.match);
+        setCachedAt(cached.savedAt);
+        setIsOffline(true);
+        setLoading(false);
+        return;
+      }
+    }
+
+    try {
+      const data = await matchService.getMatchBySlug(slug);
+      if (data) {
+        setMatch(data);
+        setIsOffline(false);
+        const savedAt = await savePublicScorecardOffline(cacheKey, data);
+        if (savedAt) setCachedAt(savedAt);
+      }
+    } catch {
+      const cached = await loadPublicScorecardOffline(cacheKey);
+      if (cached) {
+        setMatch(cached.match);
+        setCachedAt(cached.savedAt);
+        setIsOffline(true);
+      }
+    } finally {
       setLoading(false);
-    });
-    return () => {
-      active = false;
-    };
+    }
   }, [slug]);
+
+  useEffect(() => {
+    setLoading(true);
+    void loadMatchData();
+  }, [loadMatchData]);
+
+  useEffect(() => {
+    const onOffline = () => setIsOffline(true);
+    const onOnline = () => {
+      setIsOffline(false);
+      void loadMatchData();
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [loadMatchData]);
 
   useEffect(() => {
     if (!match) return;
@@ -172,6 +217,26 @@ export function MatchCentrePage() {
   return (
     <div className="space-y-6 animate-fade-up">
       <MatchHeader match={match} />
+
+      {isOffline ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-2.5 text-xs text-[#FCD34D]"
+        >
+          <span className="inline-flex items-center gap-2 font-semibold">
+            <WifiOff className="h-3.5 w-3.5" />
+            OFFLINE — Showing last saved scorecard (not live)
+          </span>
+          <div className="flex items-center gap-2">
+            <Badge variant="amber">Offline Cache</Badge>
+            {cachedAt ? (
+              <span className="text-[11px] text-[#FDE68A]">
+                Last updated: {new Date(cachedAt).toLocaleTimeString()}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {!match.isFeatured ? (
         <div className="rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/[0.08] px-4 py-2.5 text-xs text-[#FCD34D]">
