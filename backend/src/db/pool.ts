@@ -23,7 +23,7 @@ export function getDatabasePool(): Pool {
       ssl: env.DATABASE_SSL ? { rejectUnauthorized: false } : undefined,
       max: 10,
       idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 3_000,
+      connectionTimeoutMillis: 10_000,
     });
 
     pool.on('error', (error) => {
