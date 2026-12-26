@@ -10,10 +10,17 @@ import {
   saveMatchQaHistory,
 } from '../db/repository';
 import { AppError } from '../middleware/errorHandler';
+import { createRateLimit } from '../middleware/rateLimit';
 import { optionalAuth, type AuthenticatedRequest } from '../middleware/requireAuth';
 import { answerMatchQuestion, generateInningsHighlights } from '../services/aiCricket';
 
 const router = Router();
+
+const askRateLimit = createRateLimit({
+  windowMs: 60_000,
+  maxRequests: 10,
+  message: 'Too many Ask the Match requests. Please wait a few seconds before asking again.',
+});
 
 const askSchema = z.object({
   matchId: z.string().trim().min(1, 'matchId is required.').max(80),
@@ -39,7 +46,7 @@ async function resolveMatchOr404(matchIdOrSlug: string) {
  * POST /api/ai/ask
  * Answers match questions strictly grounded in PostgreSQL data for the selected match.
  */
-router.post('/ask', optionalAuth, async (req: AuthenticatedRequest, res, next) => {
+router.post('/ask', optionalAuth, askRateLimit, async (req: AuthenticatedRequest, res, next) => {
   try {
     const parsed = askSchema.safeParse(req.body);
     if (!parsed.success) {

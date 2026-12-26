@@ -47,6 +47,7 @@ export interface GroundedMatchContext {
 
 const DEFAULT_MODEL = 'gemini-2.5-flash';
 const TEMPLATE_MODEL = 'template-engine';
+const DATABASE_ENGINE_MODEL = 'database-engine';
 const ASK_CACHE_TTL_MS = 60_000;
 const QUOTA_COOLDOWN_MS = 5 * 60_000;
 
@@ -57,6 +58,7 @@ let cachedType: GenAiModule['Type'] | null = null;
 let geminiCooldownUntilMs = 0;
 
 const askResponseCache = new Map<string, { result: AskMatchResult; expiresAt: number }>();
+const inFlightAskRequests = new Map<string, Promise<AskMatchResult>>();
 
 async function getGenAiClient(): Promise<{
   ai: InstanceType<GenAiModule['GoogleGenAI']>;
@@ -187,73 +189,35 @@ export function buildTemplateCommentary(params: {
   if (ball.runs_batter === 4) {
     return `${overBall} FOUR! ${ball.batter_name} finds the fence off ${ball.bowler_name}. ${score}.`;
   }
+  if (ball.runs_batter === 3) {
+    return `${overBall} Three runs! ${ball.batter_name} pushes ${ball.bowler_name} into the deep and sprints back for three. ${score}.`;
+  }
+  if (ball.runs_batter === 2) {
+    return `${overBall} Double taken — ${ball.batter_name} works ${ball.bowler_name} into the gap for 2. ${score}.`;
+  }
+  if (ball.runs_batter === 1) {
+    return `${overBall} Single rotated — ${ball.batter_name} takes 1 off ${ball.bowler_name}. ${score}.`;
+  }
   if (ball.runs_batter === 0) {
     return `${overBall} Dot ball — ${ball.bowler_name} keeps ${ball.batter_name} quiet. ${score}.`;
   }
-  return `${overBall} ${ball.batter_name} takes ${ball.runs_batter} run${ball.runs_batter > 1 ? 's' : ''} off ${ball.bowler_name}. ${score}.`;
+  return `${overBall} ${ball.batter_name} takes ${ball.runs_batter} runs off ${ball.bowler_name}. ${score}.`;
 }
 
 /**
- * Generates commentary for every committed delivery:
- * - Ordinary balls: deterministic template commentary (zero Gemini API quota used).
- * - Wickets & milestones: uses Gemini when available, falling back cleanly to templates on 429/error.
+ * Generates commentary for every committed delivery using deterministic,
+ * strictly factual templates (zero Gemini API quota consumed by the simulator).
  */
 export async function generateBallCommentary(params: {
   ball: PersistedBall;
   match: PersistedMatch;
   scoreboard: ComputedScoreboard;
 }): Promise<{ text: string; model: string }> {
-  const { ball, match, scoreboard } = params;
-  const fallbackText = buildTemplateCommentary({ ball, scoreboard });
-
-  if (!isHighImpactDelivery(ball, scoreboard) || isGeminiQuotaCoolingDown()) {
-    return { text: fallbackText, model: TEMPLATE_MODEL };
-  }
-
-  const client = await getGenAiClient();
-  if (!client) {
-    return { text: fallbackText, model: TEMPLATE_MODEL };
-  }
-  const { ai } = client;
-  const model = getModelName();
-
-  const factPayload = {
-    match: `${match.team_home} vs ${match.team_away}`,
-    innings: ball.innings,
-    overBall: `${ball.over_number}.${ball.ball_number}`,
-    batter: ball.batter_name,
-    bowler: ball.bowler_name,
-    runsBatter: ball.runs_batter,
-    runsExtras: ball.runs_extras,
-    extraType: ball.extra_type,
-    isLegal: ball.is_legal,
-    isWicket: ball.is_wicket,
-    wicketType: ball.wicket_type,
-    currentScore: `${scoreboard.battingTeam} ${scoreboard.totalRuns}/${scoreboard.wickets} (${scoreboard.overs} ov)`,
+  const { ball, scoreboard } = params;
+  return {
+    text: buildTemplateCommentary({ ball, scoreboard }),
+    model: TEMPLATE_MODEL,
   };
-
-  try {
-    const text = await withTimeoutAndRetry(async () => {
-      const response = await ai.models.generateContent({
-        model,
-        contents: `Write 1 short, crisp cricket broadcast commentary sentence (max 28 words) for this key moment:\n${JSON.stringify(factPayload)}`,
-        config: {
-          temperature: 0.3,
-          thinkingConfig: { thinkingBudget: 0 },
-          systemInstruction:
-            'You are a live cricket commentator. Describe ONLY the exact delivery facts provided in JSON. Never invent runs, wickets, player names, or statistics not in the JSON.',
-        },
-      });
-      return response.text?.trim() || '';
-    }, 9_000, 1);
-
-    if (!text) return { text: fallbackText, model: TEMPLATE_MODEL };
-    return { text, model };
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Gemini commentary error';
-    console.warn(`[ai-commentary] Using template fallback for seq=${ball.sequence_number}: ${msg}`);
-    return { text: fallbackText, model: TEMPLATE_MODEL };
-  }
 }
 
 function checkUnanswerableFutureQuestion(question: string): string | null {
@@ -272,8 +236,158 @@ function checkUnanswerableFutureQuestion(question: string): string | null {
 }
 
 /**
- * Answers a user's question strictly grounded in the single match's PostgreSQL context,
- * with TTL caching per (matchId, question, lastSequence) and clean 429/unavailable handling.
+ * Answers simple, factual match questions directly from the PostgreSQL-grounded context
+ * without consuming Gemini API quota. Returns null for complex/open-ended questions.
+ */
+export function tryDeterministicMatchAnswer(
+  question: string,
+  context: GroundedMatchContext,
+): Omit<AskMatchResult, 'metricStrip' | 'model'> | null {
+  const q = question.trim().toLowerCase();
+  const sb = context.scoreboard;
+
+  // Skip deterministic shortcut if the question asks for analysis/why/comparison/strategy
+  if (/\b(why|compare|should|strategy|analysis|analyse|analyze|turning point|momentum|likely to win|who is likely|opinion|explain)\b/i.test(q)) {
+    return null;
+  }
+
+  // Runs needed to win / target
+  if (/\b(runs?\s+(?:are\s+)?needed|need(?:ed)?\s+to\s+win|target|chase|chasing)\b/i.test(q)) {
+    if (sb.target !== null && sb.runsNeeded !== null) {
+      const rrr = sb.requiredRunRate !== null ? ` (required run rate ${sb.requiredRunRate.toFixed(2)})` : '';
+      return {
+        answer: `${sb.battingTeam} need ${sb.runsNeeded} more run${sb.runsNeeded === 1 ? '' : 's'} from ${sb.ballsRemaining} ball${sb.ballsRemaining === 1 ? '' : 's'} to reach the target of ${sb.target}${rrr}.`,
+        refused: false,
+      };
+    }
+    return {
+      answer: `There is no target set yet because this is the first innings (${sb.battingTeam} ${sb.totalRuns}/${sb.wickets} in ${sb.overs} overs).`,
+      refused: false,
+    };
+  }
+
+  // Overs / balls remaining
+  if (/\b((?:overs?|balls?)\s+(?:are\s+|is\s+)?(?:remaining|left)|how\s+many\s+(?:overs?|balls?)\s+(?:are\s+)?(?:remaining|left))\b/i.test(q)) {
+    const wholeOvers = Math.floor(sb.ballsRemaining / 6);
+    const remBalls = sb.ballsRemaining % 6;
+    return {
+      answer: `There are ${sb.ballsRemaining} legal ball${sb.ballsRemaining === 1 ? '' : 's'} (${wholeOvers}.${remBalls} overs) remaining in innings ${sb.innings}. Current progress is ${sb.overs} overs.`,
+      refused: false,
+    };
+  }
+
+  // Boundaries (4s and 6s)
+  if (/\b(boundar(?:y|ies)|fours?|sixes|4s|6s)\b/i.test(q)) {
+    return {
+      answer: `${context.boundaries.totalBoundaries} boundaries have been scored so far in innings ${sb.innings}: ${context.boundaries.fours} fours and ${context.boundaries.sixes} sixes.`,
+      refused: false,
+    };
+  }
+
+  // Most wickets / top wicket taker
+  if (/\b(most\s+wickets?|top\s+wicket|highest\s+wicket|leading\s+wicket|who\s+has\s+taken\s+the\s+most)\b/i.test(q)) {
+    if (!context.topWicketTaker || context.topWicketTaker.wickets === 0) {
+      return {
+        answer: `No wickets have fallen yet in innings ${sb.innings} (${sb.battingTeam} ${sb.totalRuns}/${sb.wickets}).`,
+        refused: false,
+      };
+    }
+    const t = context.topWicketTaker;
+    return {
+      answer: `${t.name} leads the wicket-takers with ${t.wickets} wicket${t.wickets === 1 ? '' : 's'} for ${t.runsConceded} runs in ${t.overs} overs.`,
+      refused: false,
+    };
+  }
+
+  // Current run rate / required run rate
+  if (/\b(run\s*rate|crr|rrr|scoring\s+rate)\b/i.test(q)) {
+    const rrrPart =
+      sb.requiredRunRate !== null ? ` Required run rate is ${sb.requiredRunRate.toFixed(2)}.` : '';
+    return {
+      answer: `The current run rate for ${sb.battingTeam} is ${sb.runRate.toFixed(2)} (${sb.totalRuns}/${sb.wickets} in ${sb.overs} overs).${rrrPart}`,
+      refused: false,
+    };
+  }
+
+  // Currently batting / batter performance
+  if (/\b(who\s+is\s+(?:currently\s+)?batting|currently\s+batting|at\s+the\s+crease|current\s+batter|how\s+is\s+the\s+current\s+batter)\b/i.test(q)) {
+    const notOut = sb.batters.filter((b) => !b.isOut);
+    if (notOut.length === 0) {
+      return {
+        answer: `No active batters are recorded right now for innings ${sb.innings} (${sb.battingTeam} ${sb.totalRuns}/${sb.wickets}).`,
+        refused: false,
+      };
+    }
+    const summary = notOut
+      .map((b) => `${b.name} (${b.runs}* off ${b.balls} balls, SR ${b.strikeRate.toFixed(1)}, ${b.fours}×4, ${b.sixes}×6)`)
+      .join(' and ');
+    return {
+      answer: `Currently batting for ${sb.battingTeam}: ${summary}.`,
+      refused: false,
+    };
+  }
+
+  // Top run scorer
+  if (/\b(top\s+(?:run\s+)?scorer|highest\s+scorer|most\s+runs|leading\s+scorer)\b/i.test(q)) {
+    if (!context.topRunScorer) {
+      return {
+        answer: `No batting statistics are available yet for innings ${sb.innings}.`,
+        refused: false,
+      };
+    }
+    const top = context.topRunScorer;
+    return {
+      answer: `${top.name} is the top run-scorer with ${top.runs} runs off ${top.balls} balls.`,
+      refused: false,
+    };
+  }
+
+  // Previous over summary
+  if (/\b(previous\s+over|last\s+over)\b/i.test(q)) {
+    if (context.previousOverBalls.length === 0) {
+      return {
+        answer: 'No completed previous over is available yet in the database.',
+        refused: false,
+      };
+    }
+    const desc = context.previousOverBalls
+      .map((b) => {
+        if (b.isWicket) return `${b.overBall} W (${b.batter})`;
+        if (b.extraType) return `${b.overBall} ${b.runsExtras}${b.extraType[0].toUpperCase()}`;
+        return `${b.overBall} ${b.runsBatter}`;
+      })
+      .join(', ');
+    return {
+      answer: `Previous over deliveries: ${desc}.`,
+      refused: false,
+    };
+  }
+
+  // Extras
+  if (/\b(extras?|wides?|no[-\s]?balls?|byes?|leg[-\s]?byes?)\b/i.test(q)) {
+    const e = sb.extras;
+    return {
+      answer: `Extras total ${e.total}: ${e.wides} wides, ${e.noBalls} no-balls, ${e.byes} byes, and ${e.legByes} leg-byes.`,
+      refused: false,
+    };
+  }
+
+  // Current score / wickets fallen
+  if (/\b(current\s+score|what(?:'s|\s+is)\s+the\s+score|score\s+right\s+now|how\s+many\s+wickets\s+(?:have\s+)?fallen|total\s+runs)\b/i.test(q)) {
+    return {
+      answer: `${sb.battingTeam} are currently ${sb.totalRuns}/${sb.wickets} after ${sb.overs} overs (run rate ${sb.runRate.toFixed(2)}).`,
+      refused: false,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Answers a user's question strictly grounded in the single match's PostgreSQL context:
+ * - Refuses future/external questions immediately without calling Gemini.
+ * - Answers simple factual questions directly from PostgreSQL (zero Gemini quota used).
+ * - Deduplicates concurrent identical requests & caches Gemini answers per (matchId, lastSequence, question).
  */
 export async function answerMatchQuestion(
   question: string,
@@ -298,7 +412,16 @@ export async function answerMatchQuestion(
       answer: futureRefusal,
       refused: true,
       metricStrip: baseStrip,
-      model,
+      model: DATABASE_ENGINE_MODEL,
+    };
+  }
+
+  const deterministic = tryDeterministicMatchAnswer(question, context);
+  if (deterministic) {
+    return {
+      ...deterministic,
+      metricStrip: baseStrip,
+      model: DATABASE_ENGINE_MODEL,
     };
   }
 
@@ -308,77 +431,117 @@ export async function answerMatchQuestion(
     return { ...cached.result, cached: true };
   }
 
-  const client = await getGenAiClient();
-  if (!client) {
-    throw new AppError(
-      'Ask the Match AI is temporarily unavailable (AI key not configured on server).',
-      503,
-      'AI_UNAVAILABLE',
-    );
+  const inFlight = inFlightAskRequests.get(cacheKey);
+  if (inFlight) {
+    return inFlight;
   }
-  const { ai, Type } = client;
 
-  let response: string;
-  try {
-    response = await withTimeoutAndRetry(async () => {
-      const res = await ai.models.generateContent({
-        model,
-        contents: `MATCH_CONTEXT_JSON:\n${JSON.stringify(context)}\n\nUSER_QUESTION:\n${question}`,
-        config: {
-          temperature: 0,
-          thinkingConfig: { thinkingBudget: 0 },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              answer: { type: Type.STRING },
-              refused: { type: Type.BOOLEAN },
+  const requestPromise = (async (): Promise<AskMatchResult> => {
+    const client = await getGenAiClient();
+    if (!client) {
+      throw new AppError(
+        'Ask the Match AI is temporarily unavailable (AI key not configured on server).',
+        503,
+        'AI_UNAVAILABLE',
+      );
+    }
+    const { ai, Type } = client;
+
+    let response: string;
+    try {
+      response = await withTimeoutAndRetry(async () => {
+        const res = await ai.models.generateContent({
+          model,
+          contents: `MATCH_CONTEXT_JSON:\n${JSON.stringify(context)}\n\nUSER_QUESTION:\n${question}`,
+          config: {
+            temperature: 0,
+            thinkingConfig: { thinkingBudget: 0 },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                answer: { type: Type.STRING },
+                refused: { type: Type.BOOLEAN },
+              },
+              required: ['answer', 'refused'],
             },
-            required: ['answer', 'refused'],
-          },
-          systemInstruction: `You are "Ask the Match", a strictly grounded cricket match analyst for ${context.title} (${context.matchId}).
+            systemInstruction: `You are "Ask the Match", a strictly grounded cricket match analyst for ${context.title} (${context.matchId}).
 RULES:
 1. Use ONLY numbers, names, and facts present in MATCH_CONTEXT_JSON.
 2. NEVER invent player names, runs, wickets, predictions, or external cricket trivia.
 3. If the question asks about anything not present in MATCH_CONTEXT_JSON (e.g., future outcomes, another match, a player not in batters/bowlers, or unrelated topics), set "refused": true and reply clearly: "I cannot answer this because the requested information is not available in this match data." (or politely state Ask the Match only covers the selected match).
 4. Keep answers short, crisp, and cricket-focused (1-3 sentences).`,
-        },
-      });
-      return res.text?.trim() || '';
-    }, 10_000, 1);
-  } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : 'Gemini request failed';
-    const safeMsg = rawMsg.replace(/key=[^&\s]+/gi, 'key=***');
-    console.error(`[ai-ask] Gemini error (${model}): ${safeMsg}`);
-    const status = /\b429\b|RESOURCE_EXHAUSTED|quota|cooldown/i.test(safeMsg) ? 429 : 503;
-    throw new AppError(
-      status === 429
-        ? 'Ask the Match AI is temporarily rate-limited by Gemini quota. Please try again shortly.'
-        : 'Ask the Match AI is temporarily unavailable.',
-      status,
-      status === 429 ? 'AI_RATE_LIMITED' : 'AI_UNAVAILABLE',
-    );
-  }
-
-  const parsed = JSON.parse(response) as { answer?: string; refused?: boolean };
-  const result: AskMatchResult = {
-    answer:
-      parsed.answer?.trim() ||
-      'I cannot answer this because the requested information is not available in this match data.',
-    refused: Boolean(parsed.refused),
-    metricStrip: baseStrip,
-    model,
-  };
-
-  askResponseCache.set(cacheKey, { result, expiresAt: Date.now() + ASK_CACHE_TTL_MS });
-  if (askResponseCache.size > 200) {
-    const now = Date.now();
-    for (const [k, v] of askResponseCache) {
-      if (v.expiresAt <= now) askResponseCache.delete(k);
+          },
+        });
+        return res.text?.trim() || '';
+      }, 10_000, 1);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Gemini request failed';
+      const safeMsg = rawMsg.replace(/key=[^&\s]+/gi, 'key=***');
+      console.error(`[ai-ask] Gemini error (${model}): ${safeMsg}`);
+      if (/\b429\b|RESOURCE_EXHAUSTED|quota|cooldown/i.test(safeMsg)) {
+        throw new AppError(
+          'Ask the Match AI is temporarily rate-limited by Gemini quota. You can still ask factual questions like current score, run rate, wickets, boundaries, or overs remaining.',
+          429,
+          'AI_RATE_LIMITED',
+        );
+      }
+      if (/API_KEY_INVALID|invalid.*api.*key|\b401\b|\b403\b/i.test(safeMsg)) {
+        throw new AppError(
+          'Ask the Match AI is temporarily unavailable due to an invalid AI service configuration.',
+          503,
+          'AI_UNAVAILABLE',
+        );
+      }
+      if (/abort|timeout/i.test(safeMsg)) {
+        throw new AppError(
+          'Ask the Match AI timed out. Please try again in a moment.',
+          504,
+          'AI_TIMEOUT',
+        );
+      }
+      throw new AppError(
+        'Ask the Match AI is temporarily unavailable. Please try again shortly.',
+        503,
+        'AI_UNAVAILABLE',
+      );
     }
-  }
 
-  return result;
+    if (!response) {
+      throw new AppError(
+        'Ask the Match AI returned an empty response. Please try again.',
+        503,
+        'AI_EMPTY_RESPONSE',
+      );
+    }
+
+    const parsed = JSON.parse(response) as { answer?: string; refused?: boolean };
+    const result: AskMatchResult = {
+      answer:
+        parsed.answer?.trim() ||
+        'I cannot answer this because the requested information is not available in this match data.',
+      refused: Boolean(parsed.refused),
+      metricStrip: baseStrip,
+      model,
+    };
+
+    askResponseCache.set(cacheKey, { result, expiresAt: Date.now() + ASK_CACHE_TTL_MS });
+    if (askResponseCache.size > 200) {
+      const now = Date.now();
+      for (const [k, v] of askResponseCache) {
+        if (v.expiresAt <= now) askResponseCache.delete(k);
+      }
+    }
+
+    return result;
+  })();
+
+  inFlightAskRequests.set(cacheKey, requestPromise);
+  try {
+    return await requestPromise;
+  } finally {
+    inFlightAskRequests.delete(cacheKey);
+  }
 }
 
 /**
