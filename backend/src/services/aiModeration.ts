@@ -86,7 +86,13 @@ async function callOpenAiModeration(content: string, timeoutMs: number): Promise
     });
 
     if (!response.ok) {
-      throw new AppError('Moderation service is temporarily unavailable.', 503, 'MODERATION_UNAVAILABLE');
+      const errBody = await response.text().catch(() => '');
+      console.error(`[ai-moderation] Gemini HTTP ${response.status} (${model}): ${errBody.slice(0, 200)}`);
+      throw new AppError(
+        `Moderation service unavailable (Gemini HTTP ${response.status}).`,
+        503,
+        'MODERATION_UNAVAILABLE',
+      );
     }
 
     const json = (await response.json()) as {
@@ -148,7 +154,13 @@ async function callGeminiModeration(content: string, timeoutMs: number): Promise
     });
 
     if (!response.ok) {
-      throw new AppError('Moderation service is temporarily unavailable.', 503, 'MODERATION_UNAVAILABLE');
+      const errBody = await response.text().catch(() => '');
+      console.error(`[ai-moderation] Gemini HTTP ${response.status} (${model}): ${errBody.slice(0, 200)}`);
+      throw new AppError(
+        `Moderation service unavailable (Gemini HTTP ${response.status}).`,
+        503,
+        'MODERATION_UNAVAILABLE',
+      );
     }
 
     const json = (await response.json()) as {

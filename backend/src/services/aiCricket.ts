@@ -206,32 +206,41 @@ export async function answerMatchQuestion(
   }
   const { ai, Type } = client;
 
-  const response = await withTimeoutAndRetry(async () => {
-    const res = await ai.models.generateContent({
-      model,
-      contents: `MATCH_CONTEXT_JSON:\n${JSON.stringify(context)}\n\nUSER_QUESTION:\n${question}`,
-      config: {
-        temperature: 0,
-        thinkingConfig: { thinkingBudget: 0 },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            answer: { type: Type.STRING },
-            refused: { type: Type.BOOLEAN },
+  let response: string;
+  try {
+    response = await withTimeoutAndRetry(async () => {
+      const res = await ai.models.generateContent({
+        model,
+        contents: `MATCH_CONTEXT_JSON:\n${JSON.stringify(context)}\n\nUSER_QUESTION:\n${question}`,
+        config: {
+          temperature: 0,
+          thinkingConfig: { thinkingBudget: 0 },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              answer: { type: Type.STRING },
+              refused: { type: Type.BOOLEAN },
+            },
+            required: ['answer', 'refused'],
           },
-          required: ['answer', 'refused'],
-        },
-        systemInstruction: `You are "Ask the Match", a strictly grounded cricket match analyst for ${context.title} (${context.matchId}).
+          systemInstruction: `You are "Ask the Match", a strictly grounded cricket match analyst for ${context.title} (${context.matchId}).
 RULES:
 1. Use ONLY numbers, names, and facts present in MATCH_CONTEXT_JSON.
 2. NEVER invent player names, runs, wickets, predictions, or external cricket trivia.
 3. If the question asks about anything not present in MATCH_CONTEXT_JSON (e.g., future outcomes, another match, a player not in batters/bowlers, or unrelated topics), set "refused": true and reply clearly: "I cannot answer this because the requested information is not available in this match data." (or politely state Ask the Match only covers the selected match).
 4. Keep answers short, crisp, and cricket-focused (1-3 sentences).`,
-      },
-    });
-    return res.text?.trim() || '';
-  }, 10_000, 1);
+        },
+      });
+      return res.text?.trim() || '';
+    }, 10_000, 1);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Gemini request failed';
+    // Strip any potential key query params before logging/returning
+    const safeMsg = rawMsg.replace(/key=[^&\s]+/gi, 'key=***');
+    console.error(`[ai-ask] Gemini error (${model}): ${safeMsg}`);
+    throw new AppError(`AI service unavailable (${safeMsg})`, 503, 'AI_UNAVAILABLE');
+  }
 
   const parsed = JSON.parse(response) as { answer?: string; refused?: boolean };
   return {
