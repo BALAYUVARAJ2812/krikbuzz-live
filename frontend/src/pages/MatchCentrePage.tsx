@@ -17,14 +17,26 @@ import { PredictionsView } from '../components/predictions/PredictionsView';
 import { Badge } from '../components/ui/Badge';
 import { EmptyState } from '../components/ui/EmptyState';
 import { Skeleton } from '../components/ui/Skeleton';
+import {
+  applyLiveSnapshotToMatch,
+  type BackendBall,
+  type BackendScoreboard,
+} from '../lib/liveMatchMapper';
 import { loadPublicScorecardOffline, savePublicScorecardOffline } from '../lib/offlineScorecard';
-import { authorizedFetch, connectMatchSocket } from '../lib/realtime';
+import {
+  authorizedFetch,
+  connectMatchSocket,
+  mergeDeliveriesBySequence,
+} from '../lib/realtime';
 import { matchService } from '../services/matchService';
 import type { CommentaryItem, MatchDetail } from '../types/cricket';
 
 export function MatchCentrePage() {
   const { slug } = useParams<{ slug?: string }>();
   const [match, setMatch] = useState<MatchDetail | null>(null);
+  const [liveBalls, setLiveBalls] = useState<BackendBall[]>([]);
+  const [liveScoreboard, setLiveScoreboard] = useState<BackendScoreboard | null>(null);
+  const [scorePulseKey, setScorePulseKey] = useState(0);
   const [liveCommentary, setLiveCommentary] = useState<CommentaryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [isOffline, setIsOffline] = useState(
@@ -87,8 +99,22 @@ export function MatchCentrePage() {
   }, [loadMatchData]);
 
   useEffect(() => {
-    if (!match) return;
-    const matchId = match.isFeatured ? 'demo' : match.slug;
+    if (!match || !match.isFeatured) return;
+    const matchId = 'demo';
+
+    // Hydrate committed balls & authoritative scoreboard from PostgreSQL
+    void authorizedFetch(`/api/v1/matches/${matchId}/balls?limit=300`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { scoreboard?: BackendScoreboard; balls?: BackendBall[] } | null) => {
+        if (!body) return;
+        if (Array.isArray(body.balls)) {
+          setLiveBalls(body.balls);
+        }
+        if (body.scoreboard) {
+          setLiveScoreboard(body.scoreboard);
+        }
+      })
+      .catch(() => {});
 
     void authorizedFetch(`/api/ai/commentary/${matchId}?limit=40`)
       .then((res) => (res.ok ? res.json() : null))
@@ -138,7 +164,26 @@ export function MatchCentrePage() {
     return connectMatchSocket({
       matchSlug: matchId,
       onEvent: (event) => {
-        if (event.type === 'commentary:new') {
+        if (event.type === 'ball:new') {
+          const payload = event.data as { ball?: BackendBall };
+          if (payload?.ball) {
+            setLiveBalls((prev) => mergeDeliveriesBySequence(prev, [payload.ball!]));
+          }
+        } else if (event.type === 'score:update') {
+          const payload = event.data as { scoreboard?: BackendScoreboard };
+          if (payload?.scoreboard) {
+            setLiveScoreboard(payload.scoreboard);
+            setScorePulseKey((k) => k + 1);
+          }
+        } else if (event.type === 'match:status') {
+          const payload = event.data as { reason?: string; scoreboard?: BackendScoreboard };
+          if (payload?.reason === 'reset' || payload?.reason === 'new_match') {
+            setLiveBalls([]);
+          }
+          if (payload?.scoreboard) {
+            setLiveScoreboard(payload.scoreboard);
+          }
+        } else if (event.type === 'commentary:new') {
           const c = event.data as {
             id: string;
             over_number: number;
@@ -183,6 +228,17 @@ export function MatchCentrePage() {
     });
   }, [match]);
 
+  const displayMatch =
+    match && match.isFeatured && liveScoreboard
+      ? applyLiveSnapshotToMatch(match, liveScoreboard, liveBalls)
+      : match;
+
+  useEffect(() => {
+    if (displayMatch && !isOffline) {
+      void savePublicScorecardOffline(slug || 'featured', displayMatch);
+    }
+  }, [displayMatch, isOffline, slug]);
+
   if (loading) {
     return (
       <div className="space-y-5">
@@ -196,7 +252,7 @@ export function MatchCentrePage() {
     );
   }
 
-  if (!match) {
+  if (!displayMatch) {
     return (
       <EmptyState
         icon={<Sparkles className="h-5 w-5" />}
@@ -216,7 +272,7 @@ export function MatchCentrePage() {
 
   return (
     <div className="space-y-6 animate-fade-up">
-      <MatchHeader match={match} />
+      <MatchHeader match={displayMatch} />
 
       {isOffline ? (
         <div
@@ -238,7 +294,7 @@ export function MatchCentrePage() {
         </div>
       ) : null}
 
-      {!match.isFeatured ? (
+      {!displayMatch.isFeatured ? (
         <div className="rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/[0.08] px-4 py-2.5 text-xs text-[#FCD34D]">
           Preview notice: Detailed ball-by-ball commentary, scorecard, and charts are currently
           populated with the featured demo match dataset while multi-match backend feeds connect in
@@ -249,14 +305,17 @@ export function MatchCentrePage() {
       <div className="grid gap-6 xl:grid-cols-[1fr_360px] xl:items-start">
         {/* Primary Broadcast Lane */}
         <div className="min-w-0 space-y-5">
-          <Scoreboard match={match} />
+          <Scoreboard match={displayMatch} scorePulseKey={scorePulseKey} />
 
-          <CurrentPlayersBar batters={match.activeBatters} bowler={match.currentBowler} />
+          <CurrentPlayersBar
+            batters={displayMatch.activeBatters}
+            bowler={displayMatch.currentBowler}
+          />
 
           <RecentOversStrip
-            currentOverBalls={match.recentBalls}
-            previousOverBalls={match.previousOverBalls}
-            currentOverNumber={match.overs.split('.')[0] ?? '17'}
+            currentOverBalls={displayMatch.recentBalls}
+            previousOverBalls={displayMatch.previousOverBalls}
+            currentOverNumber={displayMatch.overs.split('.')[0] ?? '0'}
           />
 
           <div className="pt-1">
@@ -265,22 +324,27 @@ export function MatchCentrePage() {
             <div className="mt-5">
               {activeTab === 'overview' ? (
                 <div className="space-y-6">
-                  <InningsSummaryCard matchId={match.isFeatured ? 'demo' : match.slug} innings={1} />
+                  <InningsSummaryCard
+                    matchId={displayMatch.isFeatured ? 'demo' : displayMatch.slug}
+                    innings={displayMatch.inningsNumber}
+                  />
                   <OverviewPanel
-                    match={match}
+                    match={displayMatch}
                     onJumpToCommentary={() => setActiveTab('commentary')}
                   />
                 </div>
               ) : activeTab === 'commentary' ? (
                 <CommentaryTimeline
-                  items={liveCommentary.length > 0 ? liveCommentary : match.commentary}
+                  items={
+                    liveCommentary.length > 0 ? liveCommentary : displayMatch.commentary
+                  }
                 />
               ) : activeTab === 'scorecard' ? (
-                <ScorecardTable scorecards={match.scorecards} />
+                <ScorecardTable scorecards={displayMatch.scorecards} />
               ) : activeTab === 'stats' ? (
-                <MatchStatsPanel match={match} />
+                <MatchStatsPanel match={displayMatch} />
               ) : (
-                <PredictionsView match={match} />
+                <PredictionsView match={displayMatch} />
               )}
             </div>
           </div>
@@ -316,11 +380,11 @@ export function MatchCentrePage() {
           </div>
 
           {railTab === 'ai' ? (
-            <AskMatchPanel match={match} compact />
+            <AskMatchPanel match={displayMatch} compact />
           ) : (
             <FanChatPanel
-              matchSlug={match.isFeatured ? 'demo' : match.slug}
-              matchLabel={`${match.homeTeam.code} v ${match.awayTeam.code}`}
+              matchSlug={displayMatch.isFeatured ? 'demo' : displayMatch.slug}
+              matchLabel={`${displayMatch.homeTeam.code} v ${displayMatch.awayTeam.code}`}
               compact
             />
           )}
