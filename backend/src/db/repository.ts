@@ -317,7 +317,18 @@ export async function commitDeliveryTransaction(
       throw new AppError('Match not found.', 404, 'MATCH_NOT_FOUND');
     }
 
-    const nextSeq = Number(lockRes.rows[0].last_sequence) + 1;
+    const maxBallRes = await client.query<{ max_seq: string }>(
+      `SELECT COALESCE(MAX(sequence_number), 0) AS max_seq
+       FROM public.balls
+       WHERE match_id = $1`,
+      [matchId],
+    );
+
+    const nextSeq =
+      Math.max(
+        Number(lockRes.rows[0].last_sequence),
+        Number(maxBallRes.rows[0]?.max_seq ?? 0),
+      ) + 1;
     const isLegal = isLegalDelivery(input.extraType);
 
     const ballInsert = await client.query<PersistedBall>(
