@@ -1,5 +1,6 @@
 import { env } from '../config/env';
 import { AppError } from '../middleware/errorHandler';
+import { isGeminiQuotaCoolingDown, markGeminiRateLimited } from './aiCricket';
 
 export type ModerationDecision = 'ALLOW' | 'BLOCK';
 
@@ -28,7 +29,7 @@ Respond strictly with valid JSON: {"decision":"ALLOW"|"BLOCK","category":"safe"|
 const LOCAL_BLOCK_PATTERNS: Array<{ category: string; regex: RegExp }> = [
   {
     category: 'threat',
-    regex: /\b(kill\s+you|i\s+will\s+kill|murder\s+you|die\s+you|bomb\s+the|shoot\s+you)\b/i,
+    regex: /\b(kill\s+you(?:rself)?|i\s+will\s+kill|murder\s+you|die\s+you|bomb\s+the|shoot\s+you)\b/i,
   },
   {
     category: 'harassment',
@@ -131,6 +132,11 @@ async function callGeminiModeration(content: string, timeoutMs: number): Promise
     );
   }
 
+  // If Gemini is currently in 429 quota cooldown, keep Fan Chat working via deterministic local moderation
+  if (isGeminiQuotaCoolingDown()) {
+    return classifyLocally(content);
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -156,6 +162,11 @@ async function callGeminiModeration(content: string, timeoutMs: number): Promise
     if (!response.ok) {
       const errBody = await response.text().catch(() => '');
       console.error(`[ai-moderation] Gemini HTTP ${response.status} (${model}): ${errBody.slice(0, 200)}`);
+      if (response.status === 429 || response.status >= 500) {
+        if (response.status === 429) markGeminiRateLimited(new Error('429 RESOURCE_EXHAUSTED'));
+        console.warn('[ai-moderation] Falling back to local abuse filter so Fan Chat remains operational.');
+        return classifyLocally(content);
+      }
       throw new AppError(
         `Moderation service unavailable (Gemini HTTP ${response.status}).`,
         503,
@@ -168,12 +179,12 @@ async function callGeminiModeration(content: string, timeoutMs: number): Promise
     };
     const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!rawText) {
-      throw new AppError('Moderation service returned an empty response.', 503, 'MODERATION_UNAVAILABLE');
+      return classifyLocally(content);
     }
 
     const parsed = JSON.parse(rawText) as { decision?: string; category?: string };
     if (parsed.decision !== 'ALLOW' && parsed.decision !== 'BLOCK') {
-      throw new AppError('Moderation service returned an invalid verdict.', 503, 'MODERATION_UNAVAILABLE');
+      return classifyLocally(content);
     }
 
     return {
@@ -183,7 +194,8 @@ async function callGeminiModeration(content: string, timeoutMs: number): Promise
     };
   } catch (error) {
     if (error instanceof AppError) throw error;
-    throw new AppError('Moderation service timed out or failed.', 503, 'MODERATION_UNAVAILABLE');
+    console.warn('[ai-moderation] Gemini timeout/network error; falling back to local abuse filter.');
+    return classifyLocally(content);
   } finally {
     clearTimeout(timer);
   }

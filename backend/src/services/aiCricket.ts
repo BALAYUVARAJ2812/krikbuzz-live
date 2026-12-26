@@ -13,6 +13,7 @@ export interface AskMatchResult {
   refused: boolean;
   metricStrip: Array<{ label: string; value: string }>;
   model: string;
+  cached?: boolean;
 }
 
 export interface GroundedMatchContext {
@@ -45,11 +46,17 @@ export interface GroundedMatchContext {
 }
 
 const DEFAULT_MODEL = 'gemini-2.5-flash';
+const TEMPLATE_MODEL = 'template-engine';
+const ASK_CACHE_TTL_MS = 60_000;
+const QUOTA_COOLDOWN_MS = 5 * 60_000;
 
 type GenAiModule = typeof import('@google/genai', { with: { 'resolution-mode': 'import' } });
 
 let cachedGenAi: InstanceType<GenAiModule['GoogleGenAI']> | null = null;
 let cachedType: GenAiModule['Type'] | null = null;
+let geminiCooldownUntilMs = 0;
+
+const askResponseCache = new Map<string, { result: AskMatchResult; expiresAt: number }>();
 
 async function getGenAiClient(): Promise<{
   ai: InstanceType<GenAiModule['GoogleGenAI']>;
@@ -69,6 +76,20 @@ function getModelName(): string {
   return env.AI_MODERATION_MODEL.trim() || DEFAULT_MODEL;
 }
 
+export function isGeminiQuotaCoolingDown(): boolean {
+  return Date.now() < geminiCooldownUntilMs;
+}
+
+export function markGeminiRateLimited(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+    geminiCooldownUntilMs = Date.now() + QUOTA_COOLDOWN_MS;
+    console.warn(`[gemini] Rate-limited (429); cooling down AI calls for ${QUOTA_COOLDOWN_MS / 1000}s.`);
+    return true;
+  }
+  return false;
+}
+
 async function withTimeoutAndRetry<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   timeoutMs = 10_000,
@@ -76,6 +97,9 @@ async function withTimeoutAndRetry<T>(
 ): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (isGeminiQuotaCoolingDown()) {
+      throw new Error('429 RESOURCE_EXHAUSTED (cooldown active)');
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -85,8 +109,12 @@ async function withTimeoutAndRetry<T>(
     } catch (error) {
       clearTimeout(timer);
       lastError = error;
+      if (markGeminiRateLimited(error)) {
+        // Do not retry immediately on 429 quota exhaustion
+        throw error;
+      }
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       }
     }
   }
@@ -94,20 +122,100 @@ async function withTimeoutAndRetry<T>(
 }
 
 /**
- * Generates short, grounded ball-by-ball commentary using ONLY actual delivery & scoreboard data.
- * Never throws or blocks live match broadcasting if Gemini is unavailable.
+ * Determines whether a delivery is a high-impact event (wicket or 50/100 milestone)
+ * worthy of a Gemini AI commentary call. Ordinary balls use deterministic templates.
+ */
+export function isHighImpactDelivery(
+  ball: PersistedBall,
+  scoreboard: ComputedScoreboard,
+): boolean {
+  if (ball.is_wicket) return true;
+
+  const totalDeliveryRuns = ball.runs_batter + ball.runs_extras;
+  const prevTeamRuns = scoreboard.totalRuns - totalDeliveryRuns;
+  if (
+    totalDeliveryRuns > 0 &&
+    Math.floor(scoreboard.totalRuns / 50) > Math.floor(Math.max(0, prevTeamRuns) / 50)
+  ) {
+    return true;
+  }
+
+  const batter = scoreboard.batters.find((b) => b.name === ball.batter_name);
+  if (batter && ball.runs_batter > 0) {
+    const prevBatterRuns = batter.runs - ball.runs_batter;
+    if (
+      Math.floor(batter.runs / 50) > Math.floor(Math.max(0, prevBatterRuns) / 50)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Deterministic, strictly factual template commentary for ordinary deliveries
+ * (and fallback when Gemini is unavailable/rate-limited). Never claims to be Gemini.
+ */
+export function buildTemplateCommentary(params: {
+  ball: PersistedBall;
+  scoreboard: ComputedScoreboard;
+}): string {
+  const { ball, scoreboard } = params;
+  const overBall = `${ball.over_number}.${ball.ball_number}`;
+  const score = `${scoreboard.battingTeam} ${scoreboard.totalRuns}/${scoreboard.wickets} (${scoreboard.overs})`;
+
+  if (ball.is_wicket) {
+    const mode = ball.wicket_type ? ` (${ball.wicket_type})` : '';
+    return `${overBall} WICKET! ${ball.batter_name} is out${mode} off ${ball.bowler_name}. ${score}.`;
+  }
+  if (ball.extra_type === 'wide') {
+    return `${overBall} Wide called against ${ball.bowler_name}; ${ball.runs_extras} extra to ${scoreboard.battingTeam}. ${score}.`;
+  }
+  if (ball.extra_type === 'no_ball') {
+    return `${overBall} No-ball from ${ball.bowler_name} to ${ball.batter_name}; ${ball.runs_batter + ball.runs_extras} run(s) added. ${score}.`;
+  }
+  if (ball.extra_type === 'bye') {
+    return `${overBall} ${ball.runs_extras} bye(s) taken as ${ball.bowler_name} beats ${ball.batter_name}. ${score}.`;
+  }
+  if (ball.extra_type === 'leg_bye') {
+    return `${overBall} ${ball.runs_extras} leg bye(s) off ${ball.batter_name}'s pads against ${ball.bowler_name}. ${score}.`;
+  }
+  if (ball.runs_batter === 6) {
+    return `${overBall} SIX! ${ball.batter_name} dispatches ${ball.bowler_name} over the boundary. ${score}.`;
+  }
+  if (ball.runs_batter === 4) {
+    return `${overBall} FOUR! ${ball.batter_name} finds the fence off ${ball.bowler_name}. ${score}.`;
+  }
+  if (ball.runs_batter === 0) {
+    return `${overBall} Dot ball — ${ball.bowler_name} keeps ${ball.batter_name} quiet. ${score}.`;
+  }
+  return `${overBall} ${ball.batter_name} takes ${ball.runs_batter} run${ball.runs_batter > 1 ? 's' : ''} off ${ball.bowler_name}. ${score}.`;
+}
+
+/**
+ * Generates commentary for every committed delivery:
+ * - Ordinary balls: deterministic template commentary (zero Gemini API quota used).
+ * - Wickets & milestones: uses Gemini when available, falling back cleanly to templates on 429/error.
  */
 export async function generateBallCommentary(params: {
   ball: PersistedBall;
   match: PersistedMatch;
   scoreboard: ComputedScoreboard;
-}): Promise<{ text: string; model: string } | null> {
-  const client = await getGenAiClient();
-  if (!client) return null;
-  const { ai } = client;
-
-  const model = getModelName();
+}): Promise<{ text: string; model: string }> {
   const { ball, match, scoreboard } = params;
+  const fallbackText = buildTemplateCommentary({ ball, scoreboard });
+
+  if (!isHighImpactDelivery(ball, scoreboard) || isGeminiQuotaCoolingDown()) {
+    return { text: fallbackText, model: TEMPLATE_MODEL };
+  }
+
+  const client = await getGenAiClient();
+  if (!client) {
+    return { text: fallbackText, model: TEMPLATE_MODEL };
+  }
+  const { ai } = client;
+  const model = getModelName();
 
   const factPayload = {
     match: `${match.team_home} vs ${match.team_away}`,
@@ -128,29 +236,26 @@ export async function generateBallCommentary(params: {
     const text = await withTimeoutAndRetry(async () => {
       const response = await ai.models.generateContent({
         model,
-        contents: `Write 1 short, crisp cricket broadcast commentary sentence (max 28 words) for this exact delivery:\n${JSON.stringify(factPayload)}`,
+        contents: `Write 1 short, crisp cricket broadcast commentary sentence (max 28 words) for this key moment:\n${JSON.stringify(factPayload)}`,
         config: {
           temperature: 0.3,
           thinkingConfig: { thinkingBudget: 0 },
           systemInstruction:
-            'You are a live cricket commentator. Describe ONLY the exact delivery facts provided in JSON. Never invent runs, wickets, player names, shot types not implied by runs, or statistics not in the JSON.',
+            'You are a live cricket commentator. Describe ONLY the exact delivery facts provided in JSON. Never invent runs, wickets, player names, or statistics not in the JSON.',
         },
       });
       return response.text?.trim() || '';
     }, 9_000, 1);
 
-    if (!text) return null;
+    if (!text) return { text: fallbackText, model: TEMPLATE_MODEL };
     return { text, model };
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Gemini commentary error';
-    console.warn(`[ai-commentary] Non-blocking fallback for seq=${ball.sequence_number}: ${msg}`);
-    return null;
+    console.warn(`[ai-commentary] Using template fallback for seq=${ball.sequence_number}: ${msg}`);
+    return { text: fallbackText, model: TEMPLATE_MODEL };
   }
 }
 
-/**
- * Deterministic pre-check for unanswerable future predictions so we never hallucinate.
- */
 function checkUnanswerableFutureQuestion(question: string): string | null {
   const q = question.toLowerCase();
   if (
@@ -167,7 +272,8 @@ function checkUnanswerableFutureQuestion(question: string): string | null {
 }
 
 /**
- * Answers a user's question strictly grounded in the single match's PostgreSQL context.
+ * Answers a user's question strictly grounded in the single match's PostgreSQL context,
+ * with TTL caching per (matchId, question, lastSequence) and clean 429/unavailable handling.
  */
 export async function answerMatchQuestion(
   question: string,
@@ -194,6 +300,12 @@ export async function answerMatchQuestion(
       metricStrip: baseStrip,
       model,
     };
+  }
+
+  const cacheKey = `${context.matchId}:${context.scoreboard.lastSequence}:${question.trim().toLowerCase()}`;
+  const cached = askResponseCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ...cached.result, cached: true };
   }
 
   const client = await getGenAiClient();
@@ -236,14 +348,20 @@ RULES:
     }, 10_000, 1);
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'Gemini request failed';
-    // Strip any potential key query params before logging/returning
     const safeMsg = rawMsg.replace(/key=[^&\s]+/gi, 'key=***');
     console.error(`[ai-ask] Gemini error (${model}): ${safeMsg}`);
-    throw new AppError(`AI service unavailable (${safeMsg})`, 503, 'AI_UNAVAILABLE');
+    const status = /\b429\b|RESOURCE_EXHAUSTED|quota|cooldown/i.test(safeMsg) ? 429 : 503;
+    throw new AppError(
+      status === 429
+        ? 'Ask the Match AI is temporarily rate-limited by Gemini quota. Please try again shortly.'
+        : 'Ask the Match AI is temporarily unavailable.',
+      status,
+      status === 429 ? 'AI_RATE_LIMITED' : 'AI_UNAVAILABLE',
+    );
   }
 
   const parsed = JSON.parse(response) as { answer?: string; refused?: boolean };
-  return {
+  const result: AskMatchResult = {
     answer:
       parsed.answer?.trim() ||
       'I cannot answer this because the requested information is not available in this match data.',
@@ -251,6 +369,16 @@ RULES:
     metricStrip: baseStrip,
     model,
   };
+
+  askResponseCache.set(cacheKey, { result, expiresAt: Date.now() + ASK_CACHE_TTL_MS });
+  if (askResponseCache.size > 200) {
+    const now = Date.now();
+    for (const [k, v] of askResponseCache) {
+      if (v.expiresAt <= now) askResponseCache.delete(k);
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -259,6 +387,8 @@ RULES:
 export async function generateInningsHighlights(
   context: GroundedMatchContext,
 ): Promise<{ highlights: InningsHighlight[]; model: string } | null> {
+  if (isGeminiQuotaCoolingDown()) return null;
+
   const client = await getGenAiClient();
   if (!client) return null;
   const { ai, Type } = client;
