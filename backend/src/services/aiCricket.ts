@@ -1,4 +1,3 @@
-import { GoogleGenAI, Type } from '@google/genai';
 import { env } from '../config/env';
 import type { PersistedBall, PersistedMatch } from '../db/repository';
 import type { ComputedScoreboard } from './cricketScoring';
@@ -46,15 +45,23 @@ export interface GroundedMatchContext {
 
 const DEFAULT_MODEL = 'gemini-2.5-flash';
 
-let cachedGenAi: GoogleGenAI | null = null;
+type GenAiModule = typeof import('@google/genai', { with: { 'resolution-mode': 'import' } });
 
-function getGenAiClient(): GoogleGenAI | null {
+let cachedGenAi: InstanceType<GenAiModule['GoogleGenAI']> | null = null;
+let cachedType: GenAiModule['Type'] | null = null;
+
+async function getGenAiClient(): Promise<{
+  ai: InstanceType<GenAiModule['GoogleGenAI']>;
+  Type: GenAiModule['Type'];
+} | null> {
   const apiKey = env.GEMINI_API_KEY.trim() || env.AI_API_KEY.trim();
   if (!apiKey) return null;
-  if (!cachedGenAi) {
-    cachedGenAi = new GoogleGenAI({ apiKey });
+  if (!cachedGenAi || !cachedType) {
+    const sdk = await import('@google/genai');
+    cachedGenAi = new sdk.GoogleGenAI({ apiKey });
+    cachedType = sdk.Type;
   }
-  return cachedGenAi;
+  return { ai: cachedGenAi, Type: cachedType };
 }
 
 function getModelName(): string {
@@ -94,8 +101,9 @@ export async function generateBallCommentary(params: {
   match: PersistedMatch;
   scoreboard: ComputedScoreboard;
 }): Promise<{ text: string; model: string } | null> {
-  const ai = getGenAiClient();
-  if (!ai) return null;
+  const client = await getGenAiClient();
+  if (!client) return null;
+  const { ai } = client;
 
   const model = getModelName();
   const { ball, match, scoreboard } = params;
@@ -187,10 +195,11 @@ export async function answerMatchQuestion(
     };
   }
 
-  const ai = getGenAiClient();
-  if (!ai) {
+  const client = await getGenAiClient();
+  if (!client) {
     throw new Error('GEMINI_API_KEY is not configured on the backend.');
   }
+  const { ai, Type } = client;
 
   const response = await withTimeoutAndRetry(async () => {
     const res = await ai.models.generateContent({
@@ -236,8 +245,9 @@ RULES:
 export async function generateInningsHighlights(
   context: GroundedMatchContext,
 ): Promise<{ highlights: InningsHighlight[]; model: string } | null> {
-  const ai = getGenAiClient();
-  if (!ai) return null;
+  const client = await getGenAiClient();
+  if (!client) return null;
+  const { ai, Type } = client;
 
   const model = getModelName();
   const inningsPayload = {
