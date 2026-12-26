@@ -1,5 +1,6 @@
 import { env } from '../config/env';
 import type { PersistedBall, PersistedMatch } from '../db/repository';
+import { AppError } from '../middleware/errorHandler';
 import type { ComputedScoreboard } from './cricketScoring';
 
 export interface InningsHighlight {
@@ -197,7 +198,11 @@ export async function answerMatchQuestion(
 
   const client = await getGenAiClient();
   if (!client) {
-    throw new Error('GEMINI_API_KEY is not configured on the backend.');
+    throw new AppError(
+      'Ask the Match AI is temporarily unavailable (AI key not configured on server).',
+      503,
+      'AI_UNAVAILABLE',
+    );
   }
   const { ai, Type } = client;
 
