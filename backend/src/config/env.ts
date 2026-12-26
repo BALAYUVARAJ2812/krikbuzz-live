@@ -56,10 +56,21 @@ if (!parsed.success) {
   process.exit(1);
 }
 
+const DEFAULT_ALLOWED_ORIGINS = [
+  'http://localhost:5173',
+  'https://krikbuzz-live-gw14.vercel.app',
+];
+
+function normalizeOrigin(origin: string): string {
+  return origin.trim().replace(/\/+$/, '');
+}
+
+const configuredOrigins = parsed.data.CORS_ORIGIN.split(',')
+  .map(normalizeOrigin)
+  .filter((origin) => origin.length > 0 && origin !== '*');
+
 export const env = {
   ...parsed.data,
-  corsOrigins: parsed.data.CORS_ORIGIN.split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean),
+  corsOrigins: Array.from(new Set([...DEFAULT_ALLOWED_ORIGINS, ...configuredOrigins])),
   isProduction: parsed.data.NODE_ENV === 'production',
 };

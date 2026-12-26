@@ -1,4 +1,4 @@
-import cors from 'cors';
+import cors, { type CorsOptions } from 'cors';
 import express from 'express';
 import helmet from 'helmet';
 import { env } from './config/env';
@@ -9,15 +9,44 @@ import chatRouter from './routes/chat';
 import pushRouter from './routes/push';
 import apiRouter from './routes';
 
+const VERCEL_DEPLOYMENT_PATTERN = /^https:\/\/krikbuzz-live(-[a-z0-9-]+)?\.vercel\.app$/i;
+
+function isAllowedOrigin(origin: string): boolean {
+  const normalized = origin.trim().replace(/\/+$/, '');
+  return env.corsOrigins.includes(normalized) || VERCEL_DEPLOYMENT_PATTERN.test(normalized);
+}
+
+const corsOptions: CorsOptions = {
+  origin(origin, callback) {
+    // Allow non-browser / same-origin requests (curl, Render health checks, server-to-server)
+    if (!origin) {
+      callback(null, true);
+      return;
+    }
+
+    if (isAllowedOrigin(origin)) {
+      callback(null, true);
+      return;
+    }
+
+    callback(new Error(`Origin not allowed by CORS: ${origin}`));
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  optionsSuccessStatus: 204,
+};
+
 export function createApp() {
   const app = express();
+  const corsMiddleware = cors(corsOptions);
 
   app.disable('x-powered-by');
-  app.use(helmet());
+  app.use(corsMiddleware);
+  app.options('*', corsMiddleware);
   app.use(
-    cors({
-      origin: env.corsOrigins,
-      credentials: true,
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
     }),
   );
   app.use(express.json({ limit: '1mb' }));
